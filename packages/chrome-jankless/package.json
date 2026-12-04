@@ -1,6 +1,6 @@
 {
   "name": "chrome-jankless",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "The Chrome adapter for Jankless: measures a running page in the Chrome you already have, through puppeteer-core, with no test runner.",
   "license": "MIT",
   "author": "Den Odell",
@@ -62,7 +62,7 @@
     "prepack": "node ../../scripts/copy-package-docs.mjs chrome-jankless"
   },
   "dependencies": {
-    "jankless": "^1.0.0",
+    "jankless": "^1.1.0",
     "puppeteer-core": "^24.43.1"
   },
   "module": "./dist/index.js"
