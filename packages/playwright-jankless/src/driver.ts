@@ -144,6 +144,7 @@ export function locatorTarget(locator: Locator): ElementTarget {
     if (handle && (await handle.evaluate((el) => el.isConnected).catch(() => false))) return handle;
     await handle?.dispose().catch(() => undefined);
     handle = await locator.elementHandle();
+    if (!handle) throw new Error(`${String(locator)} isn't in the page`);
     return handle;
   };
   return {
