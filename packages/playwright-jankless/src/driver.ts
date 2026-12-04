@@ -1,5 +1,5 @@
 // The Playwright adapter: a PageDriver for a Playwright Page and an ElementTarget for a Locator.
-import type { Browser, BrowserContext, Locator, Page } from '@playwright/test';
+import type { Browser, BrowserContext, ElementHandle, Locator, Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import {
@@ -132,10 +132,23 @@ async function openScratch(browser: Browser, secure: boolean): Promise<ScratchPa
   }
 }
 
+/**
+ * An element by its locator. Resolving a locator runs Playwright's selector engine in the page,
+ * and a role or text locator walks the whole DOM. `scroll()` reads the scroller every 32ms while
+ * the page is still moving, so that work would land in the frames being measured. The element is
+ * found once and kept until it leaves the document, such as when a run reloads the page.
+ */
 export function locatorTarget(locator: Locator): ElementTarget {
+  let handle: ElementHandle | null = null;
+  const element = async (): Promise<ElementHandle> => {
+    if (handle && (await handle.evaluate((el) => el.isConnected).catch(() => false))) return handle;
+    await handle?.dispose().catch(() => undefined);
+    handle = await locator.elementHandle();
+    return handle;
+  };
   return {
     description: String(locator),
-    evaluate: (fn, arg) => locator.evaluate(fn as never, arg as never),
+    evaluate: async (fn, arg) => (await element()).evaluate(fn as never, arg as never),
     scrollIntoView: () => locator.scrollIntoViewIfNeeded(),
     focus: () => locator.focus(),
   };
