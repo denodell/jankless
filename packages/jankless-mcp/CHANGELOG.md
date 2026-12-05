@@ -1,6 +1,6 @@
 # jankless-mcp
 
-## 0.1.0
+## 1.1.0
 
 ### Minor Changes
 
@@ -38,4 +38,4 @@
 - Updated dependencies [401bb2a]
 - Updated dependencies [e48f136]
   - jankless@1.1.0
-  - chrome-jankless@0.1.0
+  - chrome-jankless@1.1.0

@@ -1,6 +1,6 @@
 {
   "name": "jankless-mcp",
-  "version": "0.1.0",
+  "version": "1.1.0",
   "description": "An MCP server for Jankless: a coding agent can check how smooth an interaction or a scroll is on a running page, and whether its change made it better or worse.",
   "license": "MIT",
   "author": "Den Odell",
@@ -50,8 +50,8 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "chrome-jankless": "^0.1.0",
-    "jankless": "^1.1.0",
+    "chrome-jankless": "1.1.0",
+    "jankless": "1.1.0",
     "zod": "^4.6.7"
   }
 }

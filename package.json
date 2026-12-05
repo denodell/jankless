@@ -23,7 +23,7 @@
     "test:headless-modes": "playwright test --project=mode-headless-shell --project=mode-new-headless --project=mode-headed",
     "docs:images": "npm run build && node demos/make-images.mjs",
     "changeset": "changeset",
-    "release:check": "npm run build && npm publish --dry-run --workspace jankless --workspace playwright-jankless",
+    "release:check": "npm run build && npm publish --dry-run --workspace jankless --workspace playwright-jankless --workspace chrome-jankless --workspace jankless-mcp",
     "coverage": "npm run build && node scripts/coverage/run.mjs"
   },
   "devDependencies": {
