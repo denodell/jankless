@@ -23,10 +23,10 @@ jobs:
           registry-url: https://registry.npmjs.org
           cache: npm
 
-      - name: Check the tag matches both packages
+      - name: Check the tag matches all four packages
         run: |
           version="${GITHUB_REF_NAME#v}"
-          for pkg in jankless playwright-jankless; do
+          for pkg in jankless playwright-jankless chrome-jankless jankless-mcp; do
             actual=$(node -p "require('./packages/$pkg/package.json').version")
             if [ "$actual" != "$version" ]; then
               echo "::error::$pkg is $actual, but the tag is $GITHUB_REF_NAME"
@@ -47,10 +47,10 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - run: npm run test:unit
 
-      - name: Stage both packages on npm for approval
+      - name: Stage the packages on npm for approval
         run: |
           version="${GITHUB_REF_NAME#v}"
-          for pkg in jankless playwright-jankless; do
+          for pkg in jankless playwright-jankless chrome-jankless jankless-mcp; do
             if npm view "$pkg@$version" version > /dev/null 2>&1; then
               echo "$pkg@$version is already on npm"
             else

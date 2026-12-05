@@ -2,7 +2,7 @@
 // selector, over puppeteer-core. No browser is downloaded: it drives the Chrome that's installed.
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import type { Browser, KeyInput, Page } from 'puppeteer-core';
+import type { Browser, ElementHandle, KeyInput, Page } from 'puppeteer-core';
 import {
   detectHeadlessMode,
   type BrowserEnvironment,
@@ -151,18 +151,19 @@ async function openScratch(browser: Browser, secure: boolean): Promise<ScratchPa
 }
 
 /**
- * An element by its selector, found again on every call, since each run reloads the page.
- * Selectors are Puppeteer's: CSS, and its `::-p-text(Save)`, `::-p-aria(Save)` and
- * `::-p-xpath(...)` forms.
+ * An element by its selector. Selectors are Puppeteer's: CSS, and its `::-p-text(Save)`,
+ * `::-p-aria(Save)` and `::-p-xpath(...)` forms. The text and ARIA forms walk the whole DOM, and
+ * a scroll reads the scroller every 32ms while the page is still moving, so the element is found
+ * once and kept until it leaves the document, such as when a run reloads the page.
  */
 export function selectorTarget(page: Page, selector: string): ElementTarget {
-  const withElement = async <R>(use: (el: import('puppeteer-core').ElementHandle<Element>) => Promise<R>) => {
-    const handle = await page.locator(selector).setTimeout(ELEMENT_TIMEOUT_MS).waitHandle();
-    try {
-      return await use(handle);
-    } finally {
-      await handle.dispose().catch(() => undefined);
+  let handle: ElementHandle<Element> | null = null;
+  const withElement = async <R>(use: (el: ElementHandle<Element>) => Promise<R>) => {
+    if (!handle || !(await handle.evaluate((el) => el.isConnected).catch(() => false))) {
+      await handle?.dispose().catch(() => undefined);
+      handle = await page.locator(selector).setTimeout(ELEMENT_TIMEOUT_MS).waitHandle();
     }
+    return use(handle);
   };
   return {
     description: `locator('${selector}')`,

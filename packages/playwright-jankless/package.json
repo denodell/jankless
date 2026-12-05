@@ -1,6 +1,6 @@
 {
   "name": "playwright-jankless",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Fail the build when a web UI stops being smooth. Frame, input and long-list checks for Playwright, compared against a baseline.",
   "license": "MIT",
   "author": "Den Odell",
@@ -80,7 +80,7 @@
     "prepack": "node ../../scripts/copy-package-docs.mjs playwright-jankless"
   },
   "dependencies": {
-    "jankless": "1.0.0"
+    "jankless": "1.1.0"
   },
   "peerDependencies": {
     "@playwright/test": ">=1.49.0"
