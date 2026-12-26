@@ -1,6 +1,6 @@
 # Automatic mode
 
-Automatic mode measures every test you already have, with one change to your fixtures file:
+Automatic mode measures every Playwright test you already have that opens a page. You set it up in one file, which your tests then import `test` from:
 
 ```ts
 // tests/fixtures.ts
@@ -11,49 +11,61 @@ export const test = withJankless(base, { auto: true });
 export { expect } from '@playwright/test';
 ```
 
-Tests that import `test` from this file get `jankless` and `janklessOptions` too, for explicit `measure()` and `scroll()` calls.
+If you already have a fixtures file, you only need to add `withJankless`. If your tests import `test` straight from `@playwright/test`, you change that import to this file. Your tests can then use `jankless` and `janklessOptions` too, for their own `measure()` and `scroll()` calls.
 
 ## The measurements
 
-Each test that opens a page is measured once, for its whole run, with no warm-up and no reloads. The in-page collector streams what it records to Playwright as it happens, so nothing is lost when the test navigates. That includes pages a test opens itself with `browser.newPage()` or `browser.newContext()`, and a page the test closes itself, whose last input is collected before it closes.
+Each test that opens a page is measured once, for its whole run, with no warm-up and no reloads. A script in the page sends what it records to Playwright as it happens, so the results are kept when the test navigates or closes the page. Pages a test opens itself with `browser.newPage()` or `browser.newContext()` are measured too.
 
-- `auto.interactions` lists each click, tap or key press with its element and input-to-paint time, such as `click on button#checkout: 180ms`, in order, across every page and navigation. `input.byTarget` summarizes them per element.
-- Long frames caused by those interactions are listed with the scripts responsible, as in `measure()`. Work that an interaction starts up to a second later, in a timer or after a fetch, is included. Frames from page loads and background timers are left out.
+- `auto.interactions` lists each click, tap or key press in order, with its element and its input-to-paint time, such as `click on button#checkout: 180ms`. Input-to-paint is the time until the browser next updates the screen. In the same result, `input.byTarget` summarizes them for each element.
+- Long frames, which took more than 50ms, are listed with the scripts responsible, as in `measure()`. Only frames caused by an interaction are included, along with work that starts up to a second after it, in a timer or after a fetch. Frames from page loads and background timers are left out.
 - The result is written to `test-results/jankless/<test>/auto.json` and attached as `jankless: auto`, so the [reporter](../README.md#reporter) includes it.
 
-Tests that never open a page, such as API tests, produce no result.
+A test that doesn't open a page, such as an API test, has no result.
 
 CPU throttling is disabled by default in automatic mode, with `cpuThrottling: 1`, because slowing every test 4x would slow the whole suite and could break its timeouts. If the suite has time for it, `withJankless(base, { auto: true, cpuThrottling: 4 })` enables it.
 
 ## Rolling history from main
 
-Each test's baseline is the median of its last 10 passing runs on the main branch, a count that `history` sets. A run is compared once the history has at least 3 runs, which `minHistory` sets. Until then, the result says "building history".
+Each test is compared with the median of its last 10 passing runs on the main branch. The comparison starts once there are at least 3 of those runs, and until then the result says "building history". You can change those numbers with the `history` and `minHistory` options. They go next to `auto: true`, and so do `record` and `historyDir`, which are described below.
 
-- Runs are recorded on push builds of the main or master branch in CI. GitHub Actions, GitLab CI, Azure Pipelines and CircleCI are detected. `record: true` or `JANKLESS_RECORD=1` forces recording, and `record: false` disables it. Pull requests only compare, so they never change main's history.
-- Only runs where the test itself passed are recorded.
-- Histories are keyed by test, project, platform, CPU model and CPU throttling, like `measure()` baselines, because hosted runners differ in speed, as [measurements.md](measurements.md) shows.
-- Files are kept in `historyDir`. By default that's `baselineDir` if you set one, and otherwise `.cache/playwright-jankless/history` in your project's `node_modules`: the nearest one from your Playwright config up to the project root, so a workspace package whose dependencies are hoisted uses the root's. Histories are rewritten while other tests are running, and a dev server that watches your project reloads its pages when a file it watches changes. Dev servers don't watch `node_modules`, so writing to the default folder doesn't reload any pages. A project with no `node_modules`, as with Yarn Plug'n'Play, keeps them in `jankless-history` next to the config instead, and the result notes it. That folder, or a `historyDir` or `baselineDir` elsewhere in the project, needs adding to the dev server's ignored files, such as Vite's `server.watch.ignored`.
+- Runs are recorded in CI on the `main` or `master` branch, on GitHub Actions, Azure Pipelines and CircleCI, and on the default branch in GitLab CI. For other CI systems, `record: true` or `JANKLESS_RECORD=1` records a run, and `record: false` disables recording. Pull requests compare with main's history but don't add to it.
+- A run is only recorded if the test itself passed.
+- There's a separate history for each test, project, platform, CPU model and CPU throttling setting, like `measure()` baselines. Hosted runners differ in speed, as [measurements.md](measurements.md#noise-on-github-actions) shows, so runs from different CPU models can't be compared.
+
+### Where the history is saved
+
+The history files are saved in `historyDir`. If you don't set it, they go in your `baselineDir`, which is the folder for [baselines from CI](ci.md). If you haven't set that either, they go in `node_modules/.cache/playwright-jankless/history`. In a monorepo, that's the nearest `node_modules` to your Playwright config, which can be the one at the root.
+
+The files are rewritten while other tests are running. Dev servers don't watch `node_modules`, so the default folder is safe. If the files are anywhere else in your project, a dev server might reload your pages in the middle of a test each time one changes. To avoid that, you add the folder to the files your dev server ignores, such as Vite's `server.watch.ignored`. This applies to a `historyDir` or `baselineDir` you choose, and to projects with no `node_modules`, such as those using Yarn Plug'n'Play. Those projects get a `jankless-history` folder next to the config, and the result includes a note about it.
 
 ### When a run warns
 
-A check warns when the run is worse than the history's median by more than `maxIncrease` and the metric's floor, and also worse than every one of those recent runs by more than the floor. One run of one test varies a lot, and the second condition uses each test's own variation instead of one allowance for every test. A check inside its recent range passes, with the reason "within this test's recent runs on main".
+A warning shows up in the results, but it doesn't fail the test unless you set `enforce: 'fail'`. Each measurement in a run is checked against the history, and it only gets a warning if both of these are true:
 
-On the [Mermaid live editor](https://github.com/mermaid-js/mermaid-live-editor)'s 43 measured tests, run 20 times on unchanged code on a developer Mac:
+- It's worse than the history's median by more than `maxIncrease`, which is 15% by default, and by more than a small fixed amount called a floor. [Results](../README.md#results) lists the floors.
+- It's also worse than the worst run in the history, by more than the floor.
 
-| Rule                        | Warnings on unchanged code   | A planted 60ms delay on each edit, caught |
-| --------------------------- | ---------------------------- | ----------------------------------------- |
-| Only the median             | 39 of 731 comparisons (5.3%) | 7 of the 7 tests it affects               |
-| The median and recent range | 9 of 731 (1.2%)              | 6 of 7                                    |
+The second rule is there because a single run of a test varies a lot, and some tests vary more than others. If a measurement is worse than the median but no worse than the test's other recent runs, it passes with the reason "within this test's recent runs on main".
 
-The test it missed runs the delay twice, and its input-to-paint and long frames stayed within that test's normal variation. A change smaller than a test's own variation isn't reported. Runs made hours after the history, when the whole machine was slower, still warned on 2 or 3 tests that hadn't changed, against 5 when only the median was used. A single warning is a reason to look, and [`calibrate`](../README.md#choose-maxincrease) shows which tests vary most on your machine.
+To test the two rules, the [Mermaid live editor](https://github.com/mermaid-js/mermaid-live-editor)'s 43 measured tests were run 20 times on unchanged code on a Mac, and then with a 60ms delay added to the editor's code, so that each edit in it took longer:
+
+| Rule            | Warnings on unchanged code   | Tests that caught the 60ms delay |
+| --------------- | ---------------------------- | -------------------------------- |
+| Only the median | 39 of 731 comparisons (5.3%) | 7 of the 7 it affects            |
+| Both rules      | 9 of 731 (1.2%)              | 6 of 7                           |
+
+With both rules, one test missed the delay, because its slower results were still within that test's normal variation. Some warnings are still wrong: when the tests were run again hours later, with the whole machine slower, 2 or 3 tests that hadn't changed got a warning. With only the first rule, 5 tests did. So it's worth running a test again before you act on a single warning. [`calibrate`](../README.md#choose-maxincrease) shows which tests vary most on your machine.
 
 ### Changed spec files
 
-When a spec file changes, the histories of the tests in it start again instead of failing, since the tests may now do different things. The whole spec file is hashed, so editing one test resets its neighbors too, which is conservative but simple. The result notes the reset, and the test gets a `jankless-baseline-reset` annotation.
+When you edit a spec file, the history starts again for every test in it, because the tests might now do different things. That includes the tests you didn't edit, because Jankless only checks whether the file as a whole has changed. If you edit a spec file in a pull request, its tests aren't compared in that pull request, and they're compared again once it's merged and main has 3 new runs. The result includes a note about it, and each test gets a `jankless-baseline-reset` annotation. Changes to other files, such as helpers and fixtures, don't affect the history.
 
 ## Keep the history in CI
 
-The [GitHub Action](ci.md#the-github-action-around-your-test-step) keeps the history for you, with the baselines. Without it, the history has to outlive each CI run, so `historyDir` is kept as an artifact. It's downloaded after `npm ci`, which empties `node_modules`. The pattern is the same as for [baselines in CI](ci.md), and simpler, because history files are used where they're downloaded:
+CI starts each job with an empty folder, so the history has to be saved after one run and downloaded before the next. The [GitHub Action](ci.md#the-github-action-around-your-test-step) does that for you, along with the baselines.
+
+Without the Action, you can upload the history folder as an artifact on main and download it at the start of each run. These steps go after `npm ci`, because `npm ci` deletes `node_modules`. `workflow` is the file name of the workflow they're in:
 
 ```yaml
 - uses: dawidd6/action-download-artifact@v6
@@ -75,9 +87,11 @@ The [GitHub Action](ci.md#the-github-action-around-your-test-step) keeps the his
     retention-days: 90
 ```
 
+If a test fails on main, GitHub skips that last step, so none of that run is added to the history. To keep the results from the tests that passed, you can change its condition to `if: always() && github.ref == 'refs/heads/main'`.
+
 ## Limitations
 
-- An input followed right away by a navigation isn't measured. The browser only measures an input, in Event Timing and in Long Animation Frames, once the next frame paints, and a test that clicks and then immediately calls `page.goto()` navigates before that paint. The result says "The last input before a navigation (pointerdown on …) wasn't measured" when the next document on the same page started within 250ms of the input and nothing measured it.
-- Each test is measured once, with no warm-up and no median across runs. The rolling median across main-branch runs takes their place. On a developer Mac, the first interaction on a page measured about twice as long as later ones, but on GitHub's runners it didn't, as [measurements.md](measurements.md) records, so CI histories aren't affected.
-- It only uses quick mode. Full mode, with tracing, screenshots and the CPU profile, is for explicit `measure()` and `scroll()` calls.
-- The [README's limitations](../README.md#limitations) apply too: Chromium only, and no interactions under 16ms.
+- An input followed right away by a navigation isn't measured. The browser only reports an input once it has painted the next frame, and a test that clicks and then immediately calls `page.goto()` leaves the page before that happens. When the next page starts loading within 250ms of an input that wasn't measured, the result says "The last input before a navigation (pointerdown on …) wasn't measured".
+- With no warm-up, the first interaction in a test can measure slower than it really is. On a Mac it took about twice as long as later ones. That didn't happen on GitHub's runners, as [measurements.md](measurements.md#event-timing-and-loaf) records, so it shouldn't affect a history recorded in CI.
+- It only uses quick mode, so it doesn't measure dropped frames or blank rows. For those, you can call `measure()` or `scroll()` in [full mode](mode-detection.md).
+- The [README's limitations](../README.md#limitations) apply too. It only measures in Chromium, and interactions that took less than 16ms aren't listed, because the browser doesn't report them.

@@ -1,8 +1,15 @@
 # Testing
 
-- `npm run test:unit` runs the unit tests, which need no browser.
-- `npm run test:integration` runs the integration tests in Chromium and Firefox, and the end-to-end tests, which run Playwright against the built packages.
-- `npm test` runs those and the blank-row detection tests.
-- `npm run coverage` builds the packages, runs the unit, integration and end-to-end tests with coverage, and writes a report to `coverage/`, which opens from `coverage/index.html`. It takes a while, since coverage slows the tests down; a few timing tests can fail under it for that reason alone. Pass other projects after `--` to measure them instead, such as `npm run coverage -- --project=unit`. The run fails when statements, branches, functions or lines are under 95%, so a run of a few projects fails for that reason.
+This page is for people working on Jankless itself. Most of the tests need Playwright's browsers, which you can install with `npx playwright install chromium firefox`, and the built packages, which `npm run build` makes. These are the commands to run them:
 
-Code that runs in the page, such as the collector and the replay encoder, is covered too: the run records the browser's own coverage of each page and maps it back to the source files. So is the code the end-to-end tests run from the built packages, which is mapped back to the source files through each bundle's source map.
+- `npm run test:unit` runs the unit tests, which don't need a browser.
+- `npm run test:integration` runs the integration tests, mostly in Chromium, with a few in Firefox to check that measurements are skipped there. It also runs the end-to-end tests, which use the built packages.
+- `npm test` runs all of those, and then the detection tests. Those don't test Jankless itself. They check that Chromium's own performance features still report what Jankless expects, and [measurements.md](measurements.md) has their results.
+
+## Measure code coverage
+
+`npm run coverage` builds the packages, runs the unit, integration and end-to-end tests, and writes a report that you can open at `coverage/index.html`. It includes code that runs in the browser, and code that the end-to-end tests run from the built packages.
+
+The tests run more slowly with coverage, so a few of the timing tests can fail even when nothing is wrong. You still get a report. If those tests pass with `npm test`, you can ignore the failures.
+
+The command fails if statements, branches, functions or lines are under 95%. To measure only some of the tests, you add a project from `playwright.config.ts` after `--`, such as `npm run coverage -- --project=unit`. A run like that covers less of the code, so it's expected to fail the 95% check.

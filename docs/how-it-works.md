@@ -1,65 +1,75 @@
 # How it works
 
-This page covers the design decisions behind the measurements: which browser signals the library uses and why, how it decides that a frame is an interaction's work, and how it compares results with baselines. The evidence for each decision is in [measurements.md](measurements.md).
+This page explains how Jankless takes its measurements: which browser features it uses and why, how it decides which slow frames an interaction caused, and how it compares results with a baseline. You don't need any of this to use Jankless, but it can help when a result surprises you. The test results behind these decisions are in [measurements.md](measurements.md).
 
 ## Browser signals and their limits
 
-| Source                       | Gives                                                                                                                                                                     | Limits                                                                                                                                                               |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Long Animation Frames (LoAF) | Frames over 50ms, with `blockingDuration`, `firstUIEventTimestamp`, and the scripts that ran: invoker, source, function, start time and duration                          | The 50ms threshold is fixed by the spec, and `durationThreshold` is ignored. In practice it catches about 40ms or more of script, since rendering adds to the frame. |
-| Event Timing                 | Each input's time to the next paint, with `interactionId` and `target`                                                                                                    | 16ms minimum threshold, durations in 8ms steps. Covers clicks, taps, keys and pointer events, but not scrolling or wheel events.                                     |
-| Chrome trace (full mode)     | Every compositor frame's state, which is presented, partly presented, dropped or no update, every main-thread frame's duration, the V8 CPU profile, per-frame screenshots | Internal format, Chromium only. Large with screenshots, 12–22MB per fast scroll, so each trace is parsed and discarded right away.                                   |
+| Source                       | Gives                                                                                                                                                                                                                        | Limits                                                                                                                                                                             |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Long Animation Frames (LoAF) | Frames over 50ms, with `blockingDuration`, `firstUIEventTimestamp`, and the scripts that ran: invoker, source, function, start time and duration                                                                             | The 50ms threshold is fixed. In practice, about 40ms of script is enough to go over it, because rendering adds to the frame.                                                       |
+| Event Timing                 | Each input's time to the next paint, with `interactionId` and `target`                                                                                                                                                       | Doesn't report inputs that took under 16ms, and rounds to 8ms steps. Covers clicks, taps, keys and pointer events, but not scrolling or wheel events.                              |
+| Chrome trace (full mode)     | Whether each frame was presented, partly presented, dropped or had nothing to update, and a CPU profile. With `refreshRate: 120`, also how long each main-thread frame took, and with `scroll()`, a screenshot of each frame | Chromium only, in a format that can change between versions. A trace with screenshots is 12–22MB for one fast scroll, so Jankless discards each trace as soon as it's been parsed. |
 
-The library doesn't sample `requestAnimationFrame`. rAF timestamps under-report, because a late frame keeps its scheduled time, and `performance.now()` inside a rAF callback over-reports, because a late callback doesn't always mean a dropped frame. Scrolling runs on the compositor thread, so a blocked main thread drops far fewer frames than LoAF suggests. The trace is the only accurate source for dropped frames, as the scroll-blocking table in [measurements.md](measurements.md) shows.
+A common way to measure frame rate is to time `requestAnimationFrame` callbacks. Jankless doesn't, because neither way of doing it is accurate. The timestamp passed to the callback is the time the frame was scheduled for, so it can look fine when the frame was late. If you call `performance.now()` in the callback instead, you count too many dropped frames, because a late callback doesn't always mean a dropped frame.
 
-The in-page collector wraps every observer callback, and each step that handles an entry, in its own `try`/`catch`, because an exception inside a callback silently drops the rest of that batch. It records plain numbers and strings, and describes element targets while the callback is still running. Anything it couldn't measure goes in the result's `unavailable` list instead of being thrown.
+LoAF can't count dropped frames either. The browser scrolls on a separate thread, called the compositor, so the page can keep scrolling while the main thread is blocked. Only the trace counted dropped frames accurately, as the [scroll-blocking table](measurements.md#scroll-blocking-table) shows.
+
+A script in the page collects the LoAF and Event Timing entries. If one entry causes an error, the script moves on to the next one, so the rest are still recorded. Anything it couldn't measure goes in the result's `unavailable` list, and your test doesn't get an error.
 
 ## Steps in one measurement
 
-1. The CPU is slowed 4x by default with `Emulation.setCPUThrottlingRate`. Without it, moderate jank on a fast machine produces no long frames at all.
-2. A warm-up run is made first and discarded, because the first input on a page can take a slow frame even when the page does no work.
-3. Before each run the page is reset: reloaded by default, left as it is with `'none'`, or put back by your own function. The run then starts once the page has loaded and no long frame has ended for 500ms, or after 5 seconds. A page that never goes quiet gets a note instead of a failure.
-4. The action runs between two `performance.mark()` calls. The second mark is made at least half a second after the action's last input, so work that the input starts in a timer is still between the two marks. Work that starts later than that is measured when the action includes an `expect` for its result, as most tests do. Full mode only counts trace frames between those marks, and only from the page's own renderer process, which also leaves out the compositor for Playwright's initial `about:blank` page, as [trace-categories.md](trace-categories.md) explains.
-5. The result is the median of the runs. A single run has few frames, so one stray pair of drops can move it a lot.
+1. The CPU is slowed, by 4x unless you change it. On a fast machine, a moderately slow interaction might not cause any long frames without this.
+2. Your action runs once as a warm-up, and that result is discarded. The first input on a page can be slow even when the page does no work.
+3. Before each run, the page is reloaded, unless you set the `reset` option. With `reset: 'none'`, the page is left as it is, and with a function, Jankless calls your function instead of reloading. The run then starts once the page has loaded and has gone 500ms without a long frame. If that hasn't happened after 5 seconds, the run starts anyway, and the result includes a note about it.
+4. Your action runs, and Jankless measures from just before it until your action has finished and at least half a second has passed since its last input. That includes any work that starts within half a second, such as in a short timer. If the work starts later than that, your action should include an `expect` for its result, so that the measurement doesn't end too early. Full mode marks the start and end in the trace and only counts frames between them, as [trace-categories.md](trace-categories.md#frame-counting) explains.
+5. The result is the median of all the runs, and there are 5 unless you change `runs`. A single run has so few frames that one or two dropped by chance can change its result a lot.
 
 ## Classify long frames
 
-The library sorts every long frame into interaction, load or background work, without any labels from the test. It applies these rules in order:
+Only long frames caused by an interaction count in a result. Jankless decides whether each one was caused by an interaction, by the page loading, or by something in the background. It uses the first of these rules that applies:
 
-1. A frame made only of `setInterval` callbacks is never an interaction frame. An interval timer can run inside a click's window, between the handler and the paint, especially under throttling, but it runs on a fixed schedule whatever the user does. Work that a handler starts uses `setTimeout`, `requestAnimationFrame` or promises.
-2. If the frame handled an input, shown by `firstUIEventTimestamp > 0`, it's an interaction frame when the input was already waiting as the frame started, or when some script in it ran after the input arrived.
-3. If the frame started during an Event Timing interaction, with 2ms of tolerance for rounding, it's an interaction frame. Overlapping the interaction isn't enough. A background frame that was already running when a click arrived delayed the input, and input-to-paint already includes that delay. Counting the frame as a long frame as well would make the check depend on when the timer happened to run.
-4. If a scroll event was dispatched during the frame, it's an interaction frame.
-5. If the frame started before load finished, or within 50ms after, it's load.
-6. If the frame started within a second after an input, an interaction's paint or a scroll event, it's an interaction frame. A debounced search, a `setTimeout` and a fetch that renders when it returns all do their work after the input has painted, and the person who clicked is still waiting for the result. Inputs are timed with the collector's own `pointerdown` and `keydown` listeners as well as Event Timing, because Event Timing has no entry for an input that painted in under 16ms.
-7. If an `event-listener` script ran in the frame, it's an interaction frame. This is a secondary signal that catches input the other rules missed.
-8. Anything left is background.
+1. If only `setInterval` callbacks ran in the frame, it's background, or load if the page was still loading. An interval can happen to run during a click, but it would have run whatever the user did.
+2. If the frame handled an input, which LoAF shows with a `firstUIEventTimestamp` above 0, it's an interaction. The one exception is a frame that was already running when the input arrived, and in which no script ran after that.
+3. If the frame started between an input and the paint that followed it, according to Event Timing, it's an interaction. A frame that was already running when the input arrived isn't, because the input didn't cause it. The delay it added is still part of the input-to-paint time.
+4. If there was a scroll event during the frame, it's an interaction. Event Timing doesn't report scrolling, so Jankless listens for scroll events itself.
+5. If the frame started before the page finished loading, or within 50ms after, it's load.
+6. If the frame started less than a second after an input, or less than a second after the paint that followed it or a scroll event, it's an interaction. This includes work that starts a little later, such as a debounced search, or a fetch that renders when it returns, because the user is still waiting for the result. Event Timing doesn't report inputs that took under 16ms, so Jankless also listens for `pointerdown` and `keydown` itself.
+7. If an event listener for an input ran in the frame, it's an interaction. This is a fallback, in case LoAF and Event Timing didn't report the input.
+8. Anything else is background.
 
-Rule 6 can count background work as an interaction's work: a one-off background timer that happens to run within a second of an input is counted as that input's work. The page is quiet before each `measure()` run starts, so this is rare there, and `setInterval` work is still left out by rule 1.
+Rule 6 can be wrong. If a background `setTimeout` happens to run within a second of an input, it counts as that input's work. That's rare in `measure()`, because each run only starts once the page has gone quiet.
 
-Blame is given to one script at a time, rather than to a whole frame. Inside an interaction frame, a script that started before the input arrived, such as a timer the click interrupted, isn't blamed, and its share of the frame is dropped. Each script in the report lists the interactions it blocked, in `during`, because when a framework dispatches events, LoAF names the dispatcher and not your handler, as [frameworks.md](frameworks.md) explains.
+### Name the script and the element
 
-Event Timing reports the element that was actually clicked, which is often a `span` inside a button. The library uses the nearest ancestor that matches `button, a, input, select, textarea, [role], [tabindex]`. When an element removes itself, the target is null, and the library uses the LoAF script invoker instead, for example `BUTTON#vanish.onclick`.
+A frame can include more than one script, so Jankless looks at each script separately. If a script in an interaction's frame started before the input arrived, such as a timer that was already running, it isn't listed as a cause, and its time isn't counted. Each script that is listed has the interactions it blocked in `during`. With a framework, the script's name is often the framework's instead of your handler's, as [frameworks.md](frameworks.md) explains.
+
+The element a user clicks is often a `span` inside a button. Jankless reports the button, by finding the nearest parent that matches `button, a, input, select, textarea, [role], [tabindex]`. If a click removes its own element from the page, Event Timing has no target, and Jankless uses the element that LoAF gives instead, such as `BUTTON#vanish.onclick`.
 
 ## Full-mode frame counting
 
-- A frame that the trace reports as both presented and dropped counts as both. That's how a blocked main thread appears in the results while the compositor keeps scrolling.
-- `frames.onTimePercent` is null, rather than 100, when no frame had an update.
-- The CPU profile is only taken from the thread the start mark came from, which is the page's main thread, so workers never appear in it.
+- The trace can report a frame as both presented and dropped, and Jankless counts it as both, so it adds one to the presented frames and one to the dropped ones. It happens when the compositor scrolls the page on time but the main thread is too busy to update what's on it.
+- `frames.onTimePercent` is the share of those frames that were presented, including any that were only partly presented. It's `null` if nothing on the page changed during the measurement.
+- The CPU profile only includes the page's main thread, so code in web workers isn't in it.
 
 ## Baseline comparison
 
-- The baseline key is listed in the [README](../README.md#baselines). A baseline from a different CPU model is never compared, because hosted runners of different models differ by up to 1.5x in speed, as [measurements.md](measurements.md#noise-on-github-actions) shows. The result lists the models that do have a baseline.
-- The floors stop a zero or tiny baseline from turning one extra frame into an infinite increase. The 16ms input-to-paint floor is two Event Timing steps, so a single rounding step can't trip it.
-- Percentages are compared on the bad share. `frames.onTimePercent` is compared as 100 − value, so a fall from 95% to 81% on time can't pass inside a 15% relative allowance.
-- Total blocking time is only gated with `gateTotalBlocking: true` because it's the noisiest measurement.
-- Warn mode doesn't use `expect.soft`, because a soft assertion still fails the test.
-- While calibrating, with `JANKLESS_CALIBRATE=1` set by the CLI, nothing is compared or written. Calibrate measures how much the medians vary from run to run, since that's the variation that affects a baseline comparison, and suggests the smallest 0.05 step above the worst case.
+The README covers [what a baseline belongs to](../README.md#baselines) and [when a check counts as worse](../README.md#results). These are the reasons for some of those rules:
+
+- A result is only compared with a baseline from the same CPU model, because hosted runners with different CPUs differ by up to 1.5x in speed, as [measurements.md](measurements.md#noise-on-github-actions) shows. If there isn't one, the result lists the models that do have a baseline.
+- Each measurement has a floor, and a check only gets worse if the increase is more than that. Without one, going from 0 long frames to 1 would be an infinite increase. The floor for input-to-paint is 16ms, because Event Timing rounds to 8ms steps and one step of rounding shouldn't count.
+- Frames on time are compared by the share that was late. If they fall from 95% to 81%, that looks like a drop of about 15%, which is within the default 15% allowance. But the late frames went from 5% to 19%, which is nearly four times as many, so Jankless compares those instead.
+- Total blocking time is the noisiest measurement, so it's only checked with `gateTotalBlocking: true`.
+- [`calibrate`](../README.md#choose-maxincrease) suggests how much of an increase to allow for each check. It looks at how much the medians vary from run to run, because medians are what a baseline comparison uses. It doesn't compare with your baselines or change them.
 
 ## Packages and the driver interface
 
-The repository publishes four packages. `jankless` is the measuring engine, and it doesn't depend on Playwright. It talks to the browser through a small interface in `packages/jankless/src/driver.ts`. The interface covers running a function in the page, adding an init script, reloading, a CDP session and its events, screenshots, tracing, a click, a key press, fetching a source map, and opening a scratch page for image work and replay encoding. A list to scroll is an element target with its own `evaluate`, `scrollIntoView` and `focus`.
+This section is for people who work on Jankless, or who want to write an adapter for another browser library. There are four packages:
 
-`playwright-jankless` implements that interface for a Playwright page and locator, in `packages/playwright-jankless/src/driver.ts`. It also adds the Playwright Test parts: the fixture, `toBeSmooth()`, automatic mode and the reporter. A lint rule stops core from importing Playwright, so another library such as Puppeteer can drive the same engine with its own adapter. The engine still needs Chromium, because it relies on the Chrome DevTools Protocol and Chrome's trace events.
+- `jankless` is the measuring engine. It includes the `jankless` command and the functions in `jankless/adhoc`. It doesn't depend on Playwright, but it does need Chromium, because it uses the Chrome DevTools Protocol and Chrome's trace.
+- `playwright-jankless` is the adapter for Playwright. It also adds the parts for Playwright tests: the fixture, `toBeSmooth()`, automatic mode, the reporter, and the `calibrate` and `init-agents` commands.
+- `chrome-jankless` is an adapter built on `puppeteer-core`. It starts the Chrome that's installed on your machine, or joins one that's already running.
+- `jankless-mcp` is the MCP server. It uses `chrome-jankless` unless you start it with `--adapter playwright-jankless`.
 
-The `jankless` command and the ad-hoc measurements in `jankless/adhoc` are in the engine too. `summary` and `brief` only need a run's result files. `measure` needs a browser, so the engine looks for an installed adapter, first in the project it runs in and then next to the command, and loads `<adapter>/adapter` from it. An adapter is an object with functions that open a page, do the steps and find the element to scroll, and it can add commands of its own. `playwright-jankless` adds `calibrate` and `init-agents`, which run Playwright and copy its skill. `chrome-jankless` is a second adapter, built on `puppeteer-core`. It starts the installed Chrome, or joins one that's already running, and doesn't depend on Playwright. `jankless-mcp` depends on the engine and on `chrome-jankless`, and measures through that adapter unless it's started with another.
+The engine controls the browser through an interface called a driver, which is defined in `packages/jankless/src/driver.ts`. It has functions such as running code in the page, reloading, taking a screenshot and recording a trace. Each adapter has its own version, such as `packages/playwright-jankless/src/driver.ts`. A lint rule stops the engine from importing Playwright.
+
+`npx jankless measure` needs an adapter to open the browser. It looks for one in your project first, then in the `node_modules` that the `jankless` package is installed in, and loads `<adapter>/adapter` from it. That file exports an object with functions that open a page, do the steps and find the element to scroll. It can also add its own commands. `npx jankless summary` and `npx jankless brief` only need the result files from an earlier run.

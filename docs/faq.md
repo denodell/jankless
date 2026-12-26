@@ -1,78 +1,82 @@
-# Before you adopt it
+# Before you adopt Jankless
 
-These are the questions teams usually ask before adding a performance check to their test suite. The figures come from this repository's own measurements and CI.
+These are the questions teams usually ask before they add performance checks to their Playwright tests. The figures come from this project's own measurements and CI. If you don't use Playwright, you can still [measure a page without a test](ad-hoc.md).
 
 ## Time added to a suite
 
-Checks only run where you add them, and you decide how long each one takes.
+Checks only run where you add them, and you can choose how long each one takes.
 
-| Check, measured on a Mac                            | Time                                 |
-| --------------------------------------------------- | ------------------------------------ |
-| A plain click, for comparison                       | 0.1s                                 |
-| `measure()` on a click: a warm-up and 5 runs        | 3.9s                                 |
-| `measure()` on a click, `runs: 1`                   | 0.7s                                 |
-| `measure()` in full mode: tracing and a CPU profile | 4.2s                                 |
-| `scroll()` 20,000px at `'fast'`, 5 runs             | 26s                                  |
-| Automatic mode with `withJankless`, per test        | about 0.1s: no reruns, no throttling |
+| Check, measured on a Mac                              | Time       |
+| ----------------------------------------------------- | ---------- |
+| A plain click, for comparison                         | 0.1s       |
+| `measure()` on a click: a warm-up and 5 runs          | 3.9s       |
+| `measure()` on a click, `runs: 1`                     | 0.7s       |
+| `measure()` on a click in full mode, 5 runs           | 4.2s       |
+| `scroll()` 20,000px at `'fast'`: a warm-up and 5 runs | 26s        |
+| Automatic mode with `withJankless`, per test          | about 0.1s |
 
-These times scale with the machine. Each run reloads the page and starts once the page has settled, so a check takes roughly `runs + 1` times as long as the action plus a reload. `runs`, `speed` and `distance` all change that. A common setup is automatic mode on every test, plus a handful of explicit `measure()` and `scroll()` checks for the interactions you care about most.
+Checks use quick mode unless the table says otherwise. [Full mode](mode-detection.md) also measures dropped frames and blank rows, and records a CPU profile. By default, only scheduled CI runs use it.
+
+Your times will depend on your machine. A check does your action once as a warm-up and then once for each run, and it reloads the page each time, so slow pages take longer. You can make a check quicker with fewer `runs`, or a faster or shorter scroll. Automatic mode only measures each test as it runs, with no reruns and without slowing the CPU, so it adds very little.
+
+A common setup is automatic mode on every test, with a few `measure()` and `scroll()` checks for the interactions you care about most.
 
 ## Noisy CI runners
 
-A noisy runner is unlikely to fail your build, for four reasons:
+A noisy runner is unlikely to fail your build:
 
-- Checks only warn until you set `enforce: 'fail'`, as [warn first, then fail](../README.md#warn-first-then-fail) describes. A check can move to `'fail'` once `calibrate` shows it's steady on your runner.
-- A check has to get worse by more than `maxIncrease` _and_ by more than a small floor, so one Event Timing rounding step or one extra frame can't fail it. [Results](../README.md#results) lists the floors.
-- Results are only compared on the same CPU model. On a model with no baseline, the check reports "not compared" instead of guessing, which the [CI guide](ci.md#use-a-dedicated-runner-if-you-can) covers.
-- `npx playwright-jankless calibrate` runs your suite several times on unchanged code and tells you the `maxIncrease` each check needs.
+- Checks only warn until you set `enforce: 'fail'`, as [warn first, then fail](../README.md#warn-first-then-fail) describes.
+- `npx playwright-jankless calibrate` runs your tests several times on unchanged code and shows how much each check varies on your runner. It suggests a `maxIncrease` for each one, which is how much worse a result can get before the check warns or fails. Once `calibrate` shows that a check varies by less than its `maxIncrease`, you can set it to `'fail'`.
+- A small change doesn't count, even when it's a large percentage. Going from 0 long frames, which are frames over 50ms, to 1 doesn't fail a check, for example. [Results](../README.md#results) lists the smallest change that counts for each measurement.
+- Results are only compared with a baseline, which is an earlier result, from the same CPU model. If there isn't one yet, the check passes without a comparison. GitHub's hosted runners have a few different CPUs, so this happens most in the first few runs. The [CI guide](ci.md#use-a-dedicated-runner-if-you-can) has more about it.
 
-Within one CI job, results on GitHub's runners varied by about ±2% from run to run, according to [measurements.md](measurements.md).
+Within one CI job, the total blocking time measured on GitHub's runners varied by about ±2% from run to run, as [measurements.md](measurements.md#noise-on-github-actions) shows.
 
 ## Requirements
 
-- Node 20 or later, and `@playwright/test` 1.49 or later. CI runs the suite on 1.49 and on the current version.
+- Node 20 or later, and `@playwright/test` 1.49 or later. Jankless is tested on 1.49 and on the current version.
 - Playwright Test, the `@playwright/test` runner. The bare `playwright` library isn't enough.
-- Chromium, which a Playwright project already has. New headless mode, with `channel: 'chromium'`, is the one to run.
-- No third-party runtime dependencies. `playwright-jankless` and the `jankless` package it depends on are about 300KB together.
-- Memory: 30–50MB in the test worker for a full-mode `scroll()` with a replay. The same check still passes with the worker's heap capped at 90MB. Full mode briefly opens a second page in the browser while it analyzes screenshots.
-- Disk: a result file of about 3KB per check, baselines and histories of a few KB each, and a replay video of a few hundred KB, only when a full-mode check gets worse. Traces are never written to disk.
+- Chromium, which most Playwright projects already have. New headless mode, with `channel: 'chromium'`, isn't required, but it's the closest to real Chrome.
+- The `playwright-jankless` package, which installs `jankless` too. They're about 300KB together, and have no third-party runtime dependencies.
+- 30–50MB of memory in the test worker for a full-mode `scroll()`, which also records a replay, a video of the scroll. Full mode also opens a second page in the browser for a short time, to analyze screenshots.
+- Very little disk space. Each check writes a result file of about 3KB, and baselines and histories are a few KB each. The replay is only saved when the check gets worse, and it's a few hundred KB. Traces aren't written to disk.
 
 ## Operating systems
 
-It runs on Linux, macOS and Windows. CI runs the unit and integration suites on Ubuntu and Windows, and development happens on macOS.
+Jankless runs on Linux, macOS and Windows. Its own tests run on Ubuntu and Windows, and it's developed on macOS.
 
-Linux is the steadier choice for the machine that gates, because Chrome's CPU throttling spaces timers irregularly on Windows. On a GitHub Actions Windows runner, a 100ms `setInterval` ran up to 588ms apart, while a Linux runner kept a 250ms interval to within a millisecond of schedule. Pages driven by timers measure less steadily on Windows as a result.
+If you can choose, it's best to run your checks on Linux, because results are steadier there than on Windows. With the CPU slowed, Chrome on Windows runs timers at irregular times. On a GitHub Actions Windows runner, the callbacks of a 100ms `setInterval` were up to 588ms apart, but on a Linux runner a 250ms interval ran within a millisecond of its schedule. So on Windows, pages that rely on timers give less steady results.
 
-On one Windows CI run, Chrome didn't apply CPU throttling at all: 4x left the work almost unslowed, where it applied fully in 10 other runs. Every `measure()` and `scroll()` now checks that throttling slowed a fixed loop, and the result includes a note when it didn't.
+In one of 11 Windows CI runs, Chrome didn't slow the CPU at all. Every `measure()` and `scroll()` now times a fixed loop to check that the CPU was slowed, and the result includes a note if it wasn't.
 
 ## Chromium only
 
-The signals it relies on come from Chromium: Long Animation Frames, the Event Timing details it needs, Chrome's frame-level trace, and `Emulation.setCPUThrottlingRate`. In Firefox and WebKit projects, checks are skipped with a `jankless-skipped` annotation and `null` results. They're never reported as zero or as passing.
+Jankless uses features that only Chromium has, such as the Long Animation Frames API, Chrome's trace of each frame, and slowing the CPU. In Firefox and WebKit projects, checks are skipped with a `jankless-skipped` annotation, and their results are `null`, so a skipped check doesn't look like one that passed.
 
 ## Network access and privacy
 
-There's no telemetry, and the library makes no network requests of its own. The only fetches are for source maps, to name minified functions in full mode's CPU profile. They go through the page's own request context, to the same servers your page already loads its scripts from. The reporter writes a Markdown file, and posting it to a pull request is up to your workflow.
+There's no telemetry. The only network requests Jankless makes are for your page's scripts and their source maps, so that its reports can name minified functions. They go to the same servers your page loads them from, with the page's cookies. Results are only written to files. If you want a summary on a pull request, your workflow or the [GitHub Action](ci.md) posts it.
 
 ## Lighthouse, Web Vitals and RUM
 
-- Lighthouse measures a page load in a lab. `playwright-jankless` measures the interactions your tests perform: clicks, typing, and scrolling a list.
-- RUM and INP in the field tell you about real users on real devices, after the change has shipped. `playwright-jankless` catches the regression in the pull request that causes it, and names the element and the code responsible.
-- Blank rows in a virtualized list don't show up as dropped frames or as slow INP. `scroll()` measures them from screenshots.
-
-Field data still tells you what real users see after a release, while this check runs before the merge.
+- Lighthouse mostly measures how a page loads. Jankless measures the interactions your tests do after that, such as clicks, typing and scrolling a list.
+- Real-user monitoring (RUM) and Web Vitals such as Interaction to Next Paint (INP) tell you how your app performs on real users' devices, after a change has been released. Jankless finds a regression in the pull request that causes it, and names the element and the code responsible. It's best to use both.
+- A virtualized list only builds the rows that are on screen, and it can show empty space if it builds them too slowly. Dropped frames and INP don't measure that. In full mode, `scroll()` does, from screenshots.
 
 ## Headless Chrome and real phones
 
-A CI server running headless Chrome is a long way from your users' phones. The CPU is slowed 4x by default so that moderate jank shows up on fast hardware, and the results are compared with your own baseline on the same kind of machine, instead of with an absolute target. A lab can reliably tell you whether a change made an interaction slower. Field data is what tells you how fast it is on real phones.
+A CI server running headless Chrome performs very differently from your users' mobile devices, so its results don't tell you how fast your app is for them. You need real-user monitoring for that. Jankless tells you whether a change made an interaction slower, by comparing it with a baseline from the same kind of machine. `measure()` and `scroll()` slow the CPU 4x by default, because on a fast machine a moderately slow interaction might not cause any long frames.
 
 ## Framework support
 
-The measurements come from the browser, so they work the same whichever framework rendered the page. React and Angular, both with Zone.js and zoneless, are tested. [frameworks.md](frameworks.md) covers how the reports name your handler when a framework's event dispatcher is called before it.
+The measurements come from the browser, so they work the same whichever framework rendered the page. It's tested with React, and with Angular both with and without Zone.js. [frameworks.md](frameworks.md) explains how to get your own handler's name in a report when the framework calls it for you.
 
 ## Chrome updates
 
-Chrome's trace format is internal and it does change: Chrome 131 and Chrome 153 name one of the trace fields differently, and the library handles both. A scheduled workflow runs the suite against the newest Playwright and Chromium every night. When a measurement can't be taken, the result lists it under `unavailable` with the reason. The JSON result is versioned, with `schemaVersion: 1`, and the API follows semantic versioning.
+Full mode uses Chrome's trace format, which can change between versions. For example, one field has a different name in Chrome 131 and Chrome 153, and Jankless supports both. This project's tests run against the newest Playwright and Chromium every night, to find changes like that early. If something can't be measured, the result lists it under `unavailable` with the reason.
+
+The API follows semantic versioning, and the JSON results include a `schemaVersion`, which is currently 1.
 
 ## Trying it out
 
-Automatic mode is one line in your fixtures file, and your tests stay as they are, as [automatic mode](automatic-mode.md) describes. With the default `enforce: 'warn'` it fails nothing: anything that got worse gets an annotation, and the reporter shows every test's results. Removing the line disables it again.
+The quickest way to try Jankless is [automatic mode](automatic-mode.md), which is one line in your fixtures file. By default it only warns, so it won't fail any tests. Once your main branch has recorded 3 passing runs of a test, later runs are compared with them, and a test that got worse gets an annotation. In CI, that history has to be saved between runs, which the [GitHub Action](ci.md) does for you. To stop using it, you remove the line.
