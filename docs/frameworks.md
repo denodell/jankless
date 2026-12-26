@@ -1,10 +1,12 @@
 # Attribution with frameworks
 
-When a framework's code runs between the browser and your event handler, the Long Animation Frames API (LoAF) names the framework's code instead of yours. This page records what `tests/integration/frameworks.spec.ts` measured with React and Angular, whether source maps help, and how full mode's CPU profile names the handler.
+When a user clicks a button in a React or Angular app, the browser calls the framework's code first, and the framework then calls your handler. The Long Animation Frames API (LoAF), which Jankless uses to find slow scripts, only reports the function that the browser called, so it names the framework's code instead of yours. In [full mode](mode-detection.md), Jankless also records a CPU profile, and that does name your handler. You can use full mode for one check with `{ mode: 'full' }`.
+
+This page shows what each one reported in tests with React and Angular, and whether source maps help. The tests are in `tests/integration/frameworks.spec.ts`.
 
 ## Test apps
 
-There are three apps. Each has a button whose click handler, `onCheckout`, blocks for 150ms, and a search input whose keydown handler, `onSearchKey`, blocks for 60ms. `scripts/build-test-pages.mjs` builds each app twice with esbuild, both times with source maps: `prod` is minified, the way teams ship, and `dev` keeps readable names.
+There are three apps. Each has a button whose click handler, `onCheckout`, blocks for 150ms, and a search input whose keydown handler, `onSearchKey`, blocks for 60ms. `scripts/build-test-pages.mjs` builds each app twice with esbuild, both times with source maps. The `prod` build is minified, as it would be in production, and the `dev` build keeps readable names.
 
 | App                     | Path from the event to the handler                                                                             |
 | ----------------------- | -------------------------------------------------------------------------------------------------------------- |
@@ -12,11 +14,11 @@ There are three apps. Each has a button whose click handler, `onCheckout`, block
 | Angular 21 with Zone.js | Listeners on the elements themselves, each wrapped by Zone.js. This is how most existing Angular apps run.     |
 | Angular 21 zoneless     | Listeners on the elements, called through Angular's own wrapper. The default for new Angular apps.             |
 
-Angular is bootstrapped in JIT mode, without the Angular CLI. JIT and AOT builds register listeners the same way, through Angular's `listener` instruction and, with Zone.js, its patched `addEventListener`, so JIT shouldn't hide anything an AOT build would show. If a team finds otherwise, an AOT build is the next thing to test.
+The Angular apps are compiled in the browser (JIT), without the Angular CLI. Apps built with the CLI are usually compiled ahead of time (AOT), and that hasn't been tested. JIT and AOT apps register listeners the same way, so the results should be the same.
 
 ## LoAF attribution
 
-These results are from Chrome 153, and were identical locally and on GitHub Actions, in PR #2, run 35945190946:
+These are the results for the click, from Chrome 153. They were the same on a Mac and on GitHub Actions. The `invoker` is the element and event that LoAF gives for a script, and `sourceFunctionName` is the function:
 
 | Page                    | LoAF `invoker`            | LoAF `sourceFunctionName`        | Event Timing target |
 | ----------------------- | ------------------------- | -------------------------------- | ------------------- |
@@ -29,39 +31,43 @@ These results are from Chrome 153, and were identical locally and on GitHub Acti
 
 Keydown follows the same pattern, with `DIV#root.onkeydown` for React and `INPUT#search.onkeydown` for Angular.
 
-LoAF measured the work correctly every time, with one long frame of at least 150ms for the click and one for each key press, but it never named `onCheckout` or `onSearchKey`:
+LoAF measured the work correctly every time, with one long frame of at least 150ms for the click, and a shorter one for each key press. It didn't name `onCheckout` or `onSearchKey` in any of the apps:
 
-- With React, it names React's root listener and dispatcher. The invoker is the root container, not the button.
-- With Zone.js, it names the Zone.js wrapper. The invoker is the right element, because Zone.js patches `addEventListener` on the element itself.
-- With zoneless Angular, it names an anonymous wrapper, so there's no function name at all.
+- With React, it names React's own dispatcher. The invoker is the root container instead of the button, because that's where React adds its listeners.
+- With Zone.js, it names the Zone.js wrapper. The invoker is the right element, because the listener is on the element itself.
+- With zoneless Angular, the wrapper is an anonymous function, so there's no function name at all.
 
-Event Timing names the real element every time, including behind React's delegation.
+Event Timing, the browser API that Jankless uses to time inputs, gave the right element every time, including with React.
 
 ## Source maps and LoAF
 
-LoAF's `scripts[]` only records the entry point of each script execution, which is the function the browser called. The browser calls the framework's dispatcher, and the dispatcher calls your handler, so `sourceURL` and `sourceCharPosition` are the dispatcher's. The library looks each script up in the page's source maps, in every mode, so `QS` becomes `dispatchDiscreteEvent` in `react-dom-client.production.js`, with the minified name kept in the script's `generated` field. A source map can't name `onCheckout`, though, because that function is never an entry point. The CPU profile in full mode can, because its stacks include the handler. In an app without a framework dispatcher, the entry point is your own handler, and the source map names it in quick and automatic mode too.
+If your page has source maps, Jankless uses them in every mode to turn the minified names from LoAF back into the original ones. `QS` becomes `dispatchDiscreteEvent` in `react-dom-client.production.js`, and the minified name is kept in the script's `generated` field.
+
+That still gives you the framework's function. LoAF only records the function the browser called and its position in the file, so there's nothing about `onCheckout` for a source map to look up. If your app adds its event listeners without a framework, the browser calls your handler directly, and the report names it in quick mode too.
 
 ## Linking scripts to interactions
 
-Each entry in `longFrames.topScripts` has a `during` list of the interactions whose frames that script blocked, taken from Event Timing and the scroll listener:
+Even when the function in a report is the framework's, the report still tells you which interaction was slow. Each script in `longFrames.topScripts` has a `during` list of the interactions it blocked:
 
 ```json
 {
   "invoker": "DIV#root.onclick",
-  "fn": "QS",
-  "source": "http://localhost:4173/frameworks/dist/react.prod.js",
-  "blockingMs": 104.8,
-  "during": ["click on button#checkout"]
+  "fn": "dispatchDiscreteEvent",
+  "source": "http://localhost:4173/node_modules/react-dom/cjs/react-dom-client.production.js",
+  "line": 17873,
+  "blockingMs": 111.9,
+  "during": ["click on button#checkout"],
+  "generated": { "fn": "QS", "source": "http://localhost:4173/frameworks/dist/react.prod.js" }
 }
 ```
 
-This only relies on timing, so it works the same for React, Zone.js, zoneless Angular and frameworks that weren't tested here. Failure messages and the reporter summary lead with the element, as in "click on `button#checkout`: 180ms to paint", and show the script as supporting detail.
+Jankless matches scripts to interactions by when they ran, so this works with any framework. Failure messages and the reporter summary start with the element, as in "click on `button#checkout`: 180ms to paint", and then list the scripts.
 
 ## Naming the handler with the CPU profile
 
-In full mode, the trace also records V8's sampling profiler, in the `disabled-by-default-v8.cpu_profiler` category, which takes a sample about every 140µs. The library takes the samples that fall inside the interaction's long frames and Event Timing windows, adds them up by function, and reports the top functions as `profile.hotFunctions`, each with its self time, total time and most common callers. A profile records whole call stacks, so it includes the functions that the dispatcher called.
+In full mode, Chrome's trace includes a CPU profile. About every 140µs, V8, Chrome's JavaScript engine, records which function is running and which functions called it. That includes your handler, because it's one of the functions the framework called.
 
-Minified names are mapped back through the page's source maps. V8 gives each function's position in the bundle, which is the `(` that opens its parameter list. The identifier just before that position is the minified name, and the source map gives the original name and position. The bundle position is kept as `generated`.
+Jankless takes the samples recorded during the interaction, adds them up for each function, and reports the ones that used the most CPU as `profile.hotFunctions`. Each has its self time, which is the time spent in that function, its total time, which includes the functions it called, and its most common callers. This table shows the function with the most self time for the click, followed by the functions that called it:
 
 | Page                    | Profile only                                                                        | With source maps                                                       |
 | ----------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
@@ -71,16 +77,18 @@ Minified names are mapped back through the page's source maps. V8 gives each fun
 | Angular + Zone.js, prod | `QN` ← **`onCheckout`** ← `yv_Template_button_click_1_listener` ← …                 | `busyWait` ← **`onCheckout`** ← … ← `executeListenerWithErrorHandling` |
 | Angular zoneless, prod  | `V1` ← **`onCheckout`** ← `Eg_Template_button_click_1_listener` ← …                 | `busyWait` ← **`onCheckout`** ← …                                      |
 
-`busyWait` is the test pages' stand-in for slow work, and `onCheckout` is the handler that calls it. The handler is named on every build, minified or not, behind React's dispatcher, Zone.js and Angular's listener wrapper.
+`busyWait` is the slow function in the test pages, and `onCheckout` is the handler that calls it. With source maps, every build in the table names the handler. Without them, the minified React build doesn't.
+
+To get the original names, Jankless takes the position that V8 gives for each function. That's the opening bracket of its parameters, so the minified name is just before it, and Jankless looks that name up in the source map. The position in the bundle is kept as `generated`.
 
 ### Source map loading
 
-Source maps are fetched the way the page would fetch them, through Playwright's request context, so cookies and HTTP credentials apply. `//# sourceMappingURL` comments, `data:` URLs and the `SourceMap` header all work. A page that doesn't publish maps keeps the names V8 reports, without a note, because those are the names the code really has. A map that's referenced but can't be loaded or parsed gets a note.
+Jankless fetches source maps with the page's cookies and HTTP credentials, so maps behind a sign-in work. It supports `//# sourceMappingURL` comments, `data:` URLs and the `SourceMap` header. If a page doesn't have source maps, the report uses the names in the bundle. If a script refers to a map that can't be loaded or parsed, the result includes a note about it.
 
-The decoder is written in-house, in `packages/jankless/src/sourcemap/`, with no dependencies. Index maps, which are maps with `sections`, aren't supported, and are reported as unsupported.
+Index maps, which are maps with `sections`, aren't supported, and the result includes a note about those too.
 
 ### Profile limits
 
-- Workers are left out. Each thread has its own profile, and the library only uses the profile for the thread its start mark came from, which is the page's main thread. `test-pages/worker.html` keeps a worker busy next to a slow click handler, and the worker's function never appears.
-- V8's optimizing compiler inlines small hot functions into their callers, and the sampled profile then counts their time under the caller. In `examples/react-list`, `expensiveFormat()` is inlined into the `Row` component in some runs and not in others, so the profile names one or the other, both at their `main.jsx` lines through the source map. Chrome's developer tools show the same thing.
-- `(program)` is browser work outside JavaScript, such as style, layout and painting, and `now` is `performance.now()` itself.
+- Code that runs in a web worker isn't included. Jankless only uses the profile of the page's main thread.
+- V8 sometimes merges a small function into the function that calls it, to run it faster. The profile then counts its time under the caller. In `examples/react-list`, this happens to `expensiveFormat()` in some runs, so the profile names either that function or the `Row` component that calls it. Chrome's developer tools do the same.
+- `(program)` in the list is browser work outside JavaScript, such as style, layout and painting. `now` is a call to `performance.now()`.

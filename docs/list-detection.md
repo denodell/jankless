@@ -1,60 +1,60 @@
 # Blank rows in lists
 
-A virtualized list that can't build its rows in time leaves the user scrolling through empty space, and the frame rate doesn't show it. In the costly test list below, 97% of frames were on time while 91% were blank. In full mode, `jankless.scroll()` finds these blank frames in the trace's screenshots. The [README](../README.md#scroll-a-list) covers the options, and this page explains how the measurement works.
+A virtualized list only builds the rows that are on screen, and removes them once they've scrolled away. If it can't build new rows fast enough, the user scrolls through empty space. The frame rate doesn't show this: in the slowest test list below, 97% of the frames were on time, but the list was blank in 91% of the screenshots.
+
+In [full mode](mode-detection.md), which also records a Chrome trace, `jankless.scroll()` takes screenshots while the list scrolls, and finds the frames where the list is mostly empty. The [README](../README.md#scroll-a-list) covers how to use it, and this page explains how it works.
 
 ![A drawn list frame next to a blank one](hero.png)
 
 ## Judging a frame
 
-Each measured run goes through four steps:
+This is what happens in each measured run:
 
-1. After the page settles, and before tracing starts, the library measures the list's client area, which is its box without borders or scrollbars, so a scrollbar can't count as content. It works out which colors count as blank and takes a screenshot of the list at rest to use as the reference.
-2. The scroll is traced with screenshots. Chrome records one JPEG for each frame the compositor produces, about 200 for a 3.3-second fast scroll. The images are smaller than the page, such as 500×500 for a 600×600 viewport, so the scale is worked out for each one.
-3. After tracing, each screenshot is cropped to the list and measured, and so is the reference.
-4. A frame is blank when it's drawn to less than half of the reference, a share set by `BLANK_FRAME_SHARE`.
+1. Before the scroll, Jankless works out which colors count as blank, and takes a screenshot of the list while it isn't moving. This is the reference that every frame is compared with.
+2. The list scrolls while Chrome records a screenshot of each frame, about 200 for a fast scroll that lasts 3.3 seconds.
+3. Afterwards, each screenshot is cropped to the list, without its borders or scrollbars, and Jankless measures how much of the list is drawn. The reference is measured the same way.
+4. A frame is blank if less than half as much of the list is drawn as in the reference.
 
 ### Counting drawn lines
 
-Even a fully drawn list is mostly background: padding, the spacing between rows and each row's own fill. Counting background pixels doesn't tell a drawn list from a blank one, so the library counts lines instead, meaning pixel rows for vertical scrolling and pixel columns for horizontal scrolling. A pixel is blank when each of its red, green and blue values is within 24 of a blank color, a tolerance that allows for JPEG noise. A line has content when at least 1% of its pixels, and at least 2 of them, aren't blank.
+Even a fully drawn list is mostly background, such as padding and the space between rows, so counting background pixels doesn't tell you whether the rows are there. Jankless counts lines instead. A line is a row of pixels when the list scrolls vertically, or a column of pixels when it scrolls horizontally. It has content if at least 1% of its pixels are something other than a blank color, with a minimum of 2 pixels. A pixel counts as blank if its red, green and blue values are each within 24 of a blank color, because JPEG compression changes colors slightly.
 
-Each row of the test list is 80 lines tall, and 70 of them have content, which is the row's 70px poster, so a fully drawn test list measures 87.5%. Because each frame is compared with the list's own reference, a sparse layout isn't penalized for its whitespace.
+In the test list, each row is 80 pixels tall and has a 70-pixel poster in it. So 70 of every 80 lines have content, and a fully drawn list measures 87.5%. Each list is only compared with its own reference, so a design with a lot of white space doesn't count as blank.
 
 ### Blank colors
 
-- `list.background: 'auto'`, the default, uses the list's computed background. If that's transparent, it uses the first ancestor with an opaque background, and falls back to white with a note if there's none. It can also be set to any CSS color.
-- `list.placeholders` adds more colors that count as blank. Each entry is a CSS color or a selector, and for a selector the matching element's background color is used, which suits skeleton rows. A selector that matches nothing at the start of a run is ignored, with a note.
+These are options for `scroll()`, such as `{ list: { placeholders: ['.skeleton-row'] } }`:
+
+- `list.background` is the list's background color. By default it's `'auto'`, which uses the background color of the list, or of the nearest parent that has one. If there isn't one, it uses white, and the result includes a note about it. You can also set it to any CSS color.
+- `list.placeholders` is for other colors that should count as blank, such as skeleton rows. Each entry is a CSS color, or a selector for an element whose background color should be used. If a selector doesn't match anything at the start of a run, it's ignored, and the result includes a note about it.
 
 ### Detecting a virtualized list
 
-While each run scrolls, a `MutationObserver` counts the elements removed from inside the scroller. If a run removes at least 3, the value of `MIN_REMOVED_ROWS`, the list counts as virtualized and `list.virtualized` is `true` in the result. An ordinary page removes nothing as it scrolls, and neither does an infinite list that only appends rows.
+While the list scrolls, Jankless counts the elements that are removed from it. If at least 3 are removed in a run, the list counts as virtualized, and `list.virtualized` is `true` in the result. An ordinary page doesn't remove elements as it scrolls, and neither does an infinite list that only adds rows.
 
-On a list that isn't virtualized, blank frames are still measured and reported, but they aren't gated. There, a frame drawn to less than half of the starting view means the content further down has more empty space, and nothing was late to draw. The result gets a note saying so, and the replay shows the frame rate without marking any rows as not drawn. `list: { virtualized: true }` or `false` overrides the detection.
+If a list isn't virtualized, its rows are usually all built before the scroll, so they can't be late. A blank frame usually means that part of the page is just emptier, such as a wide space between two sections. So blank frames are still reported, with a note, but they don't make a check fail or warn, and the replay doesn't mark them. If the detection gets your list wrong, you can set `list: { virtualized: true }` or `false`.
 
 ### Decoding in the browser
 
-Trace screenshots are JPEGs. They could be decoded in Node with a dependency such as `jpeg-js`, a pure-JavaScript decoder, but the library uses the Chromium that's already running. After tracing stops, it decodes them in a throwaway page with `createImageBitmap` and `OffscreenCanvas`. This has three advantages:
+The screenshots are JPEGs, and Jankless decodes them in the Chromium that's already running, in a separate page that it opens after the scroll and then closes. That way it doesn't need an image library, and Chrome decodes images quickly: 200 frames took about 0.5s to decode and measure on a Mac, and 1.2s on a GitHub Actions runner. The extra page has its own browser context, so it can't affect the page being measured.
 
-- It adds no dependency.
-- Chrome's native decoder is fast. 200 frames decode and measure in about 0.5s locally and 1.2s on a 4-vCPU GitHub Actions runner, inside a 2-second budget that `tests/integration/list.spec.ts` asserts.
-- The throwaway page has its own browser context, so it can't affect the page being measured.
-
-The line-counting function, in `packages/jankless/src/list/coverage.ts`, is plain code with no dependencies. It runs in that page, and unit tests call it directly in Node.
+The code that counts lines is in `packages/jankless/src/list/coverage.ts`.
 
 ## Replays
 
-A replay is a WebM video of one extra run, made after the measured runs, and attached to the test as `jankless replay: <label>`. The [README](../README.md#replays) covers when a replay is attached.
+A replay is a video that shows what happened during the scroll, so you can watch the rows go missing. It's attached to the test as `jankless replay: <label>`. The [README](../README.md#replays) covers when you get one.
 
 ![A replay frame: the empty list is outlined in black and tagged "Blank: rows not rendered yet". Below it, large type reads 60 frames per second beside a chart of the frame rate.](replay-frame.png)
 
-Each frame of the video shows the list with an outline. On a blank frame, the outline turns black and a tag says **Blank: rows not rendered yet**, with the empty list still visible inside it. Below the list, the frame rate over the last 250ms appears in large type, in red when frames are being dropped. It's the share of frames presented, out of those that had something to show, expressed at 60Hz. Beside it, a chart of the frame rate across the run draws in as the video plays, black at 60 frames per second and red below that, with the elapsed time under the playhead. The video plays at a quarter of real speed, set by `REPLAY_SLOWDOWN`, because at 60 frames a second a blank frame lasts only 16ms. The panel is set in Archivo, which the package includes, so a replay looks the same on every machine.
+The list has an outline around it. On a blank frame, the outline turns black and a tag says **Blank: rows not rendered yet**. Below the list is the frame rate over the last 250ms, which turns red when frames are being dropped, next to a chart of the frame rate over the whole run. The video plays at a quarter of real speed, because at 60 frames per second a blank frame only lasts 16ms.
 
-Recording frames takes compositor time, so the replay's run is kept apart from the measured runs and never counted. Its frames come from Chrome's screencast, `Page.startScreencast`, at the page's own size, up to 1280px on the longer side. A trace's screenshots would be too small for a desktop-sized page: Chrome fits them in 250px or 500px, depending on its version. The panel is laid out for a 500px recording and scales up with a wider one. With `replay: 'off'` there's no extra run, and when no replay is wanted, nothing is encoded.
+Recording a video slows the browser down, so Jankless makes one extra run for the replay after the measured runs, and doesn't include it in the results. With `replay: 'off'`, it skips that run. The video is the same size as the page, up to 1280px on its longer side. It comes from Chrome's screencast, because the screenshots in a trace are at most 500px and would be too small to see much in.
 
-Encoding uses WebCodecs, with `VideoEncoder` and VP8, in a throwaway page of the same Chromium. That page is served from `http://localhost`, because WebCodecs needs a secure context. The library writes the WebM container itself, in `packages/jankless/src/replay/webm.ts`, including cues so the report's player can seek, and has no dependencies for it. A 3.3-second fast scroll becomes a 15-second replay of about 500KB, encoded in under a second locally.
+The video is a WebM file, which Jankless encodes in the browser with the WebCodecs API, so it doesn't need a video library. A 3.3-second scroll becomes a 15-second replay of about 500KB, and took less than a second to encode on a Mac.
 
 ## Results
 
-These results come from the test list, `test-pages/list.html`, at 600×600, scrolled 20,000px at 6,000px/s with the mouse wheel, with no CPU throttling. Each is the median of 3 runs, measured locally on Chrome 153:
+These results come from the test list, `test-pages/list.html`, in a 600×600 window. It was scrolled 20,000px at 6,000px/s with the mouse wheel, without slowing the CPU. Each result is the median of 3 runs on a Mac, with Chrome 153. The time per row is how long each row takes to build, and overscan is how many extra rows are built outside the visible area on each side. "Least drawn" is how much of the list was drawn in the emptiest frame, compared with the reference:
 
 | List                                                               | Frames on time | Dropped | **Blank frames** | Least drawn |
 | ------------------------------------------------------------------ | -------------- | ------- | ---------------- | ----------- |
@@ -62,18 +62,20 @@ These results come from the test list, `test-pages/list.html`, at 600×600, scro
 | Moderate (4ms per row, overscan 2)                                 | 100%           | 0       | **0%**           | 100%        |
 | Costly (15ms per row, no overscan)                                 | 97.2%          | 6       | **90.7%**        | 0%          |
 | Costly, dark background (`#202020`)                                | –              | –       | **> 50%**        | –           |
-| Horizontal, cheap / costly                                         | –              | –       | **0% / 92.2%**   | 100% / 0%   |
-| Skeleton rows (grey for 250ms), not named / named as a placeholder | –              | –       | **0% / 97.5%**   | 89.6% / 0%  |
+| Horizontal, cheap / costly rows as above                           | –              | –       | **0% / 92.2%**   | 100% / 0%   |
+| Skeleton rows (gray for 250ms), without / with `list.placeholders` | –              | –       | **0% / 97.5%**   | 89.6% / 0%  |
 
-On GitHub Actions, on an AMD EPYC 9V74 with 4 vCPUs in PR #5, the cheap list was 0% blank and the costly list 92.2%, which was 188 of 204 frames, with 97.2% of frames on time. The horizontal lists were 0% / 92.6%, and the skeleton rows 0% / 97.5%. Analyzing 200 frames took 1.2s there, inside the 2-second budget but with less room to spare than the 0.5s it took locally.
+A dash means the value wasn't recorded. The skeleton rows are why `list.placeholders` exists: without it, gray rows count as drawn, and the list looks fine.
+
+The results on GitHub Actions were nearly the same. The cheap list was 0% blank and the costly list was 92.2% blank, with 97.2% of its frames on time. The horizontal lists were 0% and 92.6% blank, and the skeleton rows were 0% and 97.5% blank.
 
 ## Limitations
 
-- Blank rows need full mode, because quick mode has no screenshots. In quick mode, `scroll()` reports long frames and input, with a note that blank rows need full mode.
-- The list must be visible, and the reference must have some content. A list drawn entirely in its own background color can't be judged, and is reported as unavailable.
-- Screenshots only cover the viewport, so any part of the list outside it isn't measured.
-- If no run scrolled the list, `list` is null and listed in `unavailable`, since 0% blank would describe a list that stood still.
-- The list has to scroll natively, so that its `scrollTop` or `scrollLeft` changes. Some components scroll themselves instead: they handle wheel events and move their content with transforms, as code editors like Monaco do. `scroll()` detects no movement there and reports that nothing scrolled.
-- Touch scrolling sends real touch events, with `Input.dispatchTouchEvent`, and `scroll()` throws if `navigator.maxTouchPoints` is 0. `Input.synthesizeScrollGesture` with a touch source isn't used, because on Linux it scrolls nothing and reports no error, as [measurements](measurements.md) records.
-- `distance: 'end'` is capped at 20,000px, the value of `END_CAP_PX`. The test list's end is 399,400px away, which would take over a minute per run at 6,000px/s, produce a trace of hundreds of MB with screenshots, and change whenever the data does.
-- `input: 'keys'` makes at most 100 presses per run. Event Timing doesn't report presses handled in under 16ms, its minimum threshold, so `input.interactions` only counts the slower ones, and `scroll.keyPresses` gives the total.
+- Blank rows are only measured in full mode, because quick mode doesn't take screenshots.
+- The list has to be on screen and have some content in it at the start. If everything in it is the same color as its background, the measurement is reported as unavailable.
+- Any part of the list outside the browser window isn't measured.
+- If the list didn't scroll in any of the runs, `list` is `null` and the reason is in `unavailable`. It isn't reported as 0% blank.
+- The browser has to do the scrolling, so that the element's `scrollTop` or `scrollLeft` changes. Some components, such as the Monaco code editor, handle wheel events themselves and move their content with CSS transforms. `scroll()` reports that nothing scrolled in those.
+- `input: 'touch'` needs a touch-enabled page, and `scroll()` throws an error without one.
+- `distance: 'end'` stops after 20,000px, because a long list would take too long to scroll and produce a very large trace. The end of the test list is 399,400px away, which would take over a minute for each run.
+- `input: 'keys'` presses a key at most 100 times in each run. In the result, `scroll.keyPresses` is the number of presses. `input.interactions` can be lower, because the browser doesn't report presses that took under 16ms.
