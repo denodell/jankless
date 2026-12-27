@@ -67,6 +67,21 @@ test('a full-mode scroll of a list: frames and blank rows', async ({ baseURL }) 
   expect(r.result.list!.blankFramePercent).not.toBeNull();
 });
 
+test('blank rows are measured on a page that had already scrolled', async ({ baseURL }) => {
+  const r = await measure({
+    url: `${baseURL}/scroll.html`,
+    setup: [
+      { action: 'press', key: 'PageDown' },
+      { action: 'press', key: 'PageDown' },
+      { action: 'wait', ms: 500 },
+    ],
+    scroll: { selector: 'html', distance: 1000 },
+    mode: 'full',
+  });
+  expect(r.result.unavailable).toEqual([]);
+  expect(r.result.list!.blankFramePercent).not.toBeNull();
+});
+
 test('every kind of step, and a comparison with the baseline', async ({ baseURL }) => {
   const request = {
     url: `${baseURL}/search.html`,
