@@ -3,7 +3,7 @@ import type { CdpSession, PageDriver } from './driver.js';
 const SCREENCAST_QUALITY = 80;
 
 export interface ScreencastFrames {
-  /** Base64 JPEGs, in order. */
+  /** Base64 JPEGs, in the order they were shown. */
   jpegs: string[];
   /** When each frame was shown, in ms since the epoch (the page's timeOrigin clock). */
   epochMs: number[];
@@ -36,11 +36,13 @@ export class PageCdp {
    * the next. https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
    */
   async screencast(size: { width: number; height: number }): Promise<Screencast> {
-    const frames: ScreencastFrames = { jpegs: [], epochMs: [] };
+    const frames: { jpeg: string; epochMs: number }[] = [];
     const onFrame = (e: { data: string; sessionId: number; metadata?: { timestamp?: number } }) => {
-      frames.jpegs.push(e.data);
-      // The frame's swap time, in seconds since the epoch. When Chrome leaves it out, the time it arrived.
-      frames.epochMs.push(e.metadata?.timestamp !== undefined ? e.metadata.timestamp * 1000 : Date.now());
+      frames.push({
+        jpeg: e.data,
+        // The frame's swap time, in seconds since the epoch. When Chrome leaves it out, the time it arrived.
+        epochMs: e.metadata?.timestamp !== undefined ? e.metadata.timestamp * 1000 : Date.now(),
+      });
       this.session.send('Page.screencastFrameAck', { sessionId: e.sessionId }).catch(() => undefined);
     };
     this.session.on('Page.screencastFrame', onFrame);
@@ -55,7 +57,9 @@ export class PageCdp {
       stop: async () => {
         await this.session.send('Page.stopScreencast').catch(() => undefined);
         this.session.off('Page.screencastFrame', onFrame);
-        return frames;
+        // Chrome can send two frames in the wrong order. A replay encoded that way doesn't play.
+        frames.sort((a, b) => a.epochMs - b.epochMs);
+        return { jpegs: frames.map((f) => f.jpeg), epochMs: frames.map((f) => f.epochMs) };
       },
     };
   }
