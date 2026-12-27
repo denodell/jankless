@@ -106,8 +106,14 @@ export function puppeteerDriver(page: Page): PageDriver {
       const v = page.viewport();
       return v ? { width: v.width, height: v.height } : null;
     },
-    screenshot: async (clip) =>
-      Buffer.from(await page.screenshot({ clip, type: 'png', captureBeyondViewport: false })),
+    screenshot: async (clip) => {
+      // Puppeteer's clip starts at the top of the document, and the engine's at the top of the viewport.
+      const scrolled = await page.evaluate(() => ({ x: window.scrollX, y: window.scrollY }));
+      const inDocument = { ...clip, x: clip.x + scrolled.x, y: clip.y + scrolled.y };
+      return Buffer.from(
+        await page.screenshot({ clip: inDocument, type: 'png', captureBeyondViewport: false }),
+      );
+    },
     click: (x, y) => page.mouse.click(x, y),
     press: (key) => page.keyboard.press(key as KeyInput),
     cdp: async (): Promise<CdpSession> => {
