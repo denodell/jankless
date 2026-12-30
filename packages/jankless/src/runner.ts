@@ -460,8 +460,7 @@ async function measureRun(
   tally.overflow.scrolls += snapshot.overflow.scrolls;
   if (run === 0) return null; // warm-up, discarded
 
-  const replay =
-    forReplay && trace && cast ? await replayOfRun(ctx, trace, snapshot, cast, listPrepared) : null;
+  const replay = forReplay && trace && cast ? replayOfRun(ctx, trace, snapshot, cast, listPrepared) : null;
   return summarizeRun(snapshot, trace, list, replay);
 }
 
@@ -494,16 +493,16 @@ async function analyzeListRun(
 
 /**
  * The replay run's frames: its screencast, with the trace's frame timeline and the collector's
- * inputs and long frames placed on the same clock. For scroll(), each frame's drawn share, so
- * blank frames are marked. The frame timeline is dropped from the trace afterwards.
+ * inputs and long frames placed on the same clock. For scroll(), a way to get each frame's drawn
+ * share, so blank frames are marked. The frame timeline is dropped from the trace afterwards.
  */
-async function replayOfRun(
+function replayOfRun(
   ctx: MeasureContext,
   trace: ParsedTrace,
   snapshot: CollectorSnapshot,
   cast: ScreencastFrames,
   listPrepared: ListPrepared | { unavailable: string } | null,
-): Promise<ReplayInput | null> {
+): ReplayInput | null {
   const offset = trace.pageOffsetUs;
   const frameTimeline = trace.frameTimeline;
   trace.frameTimeline = [];
@@ -513,11 +512,14 @@ async function replayOfRun(
   const times = cast.epochMs.map((t) => traceUs(t - snapshot.timeOrigin));
   const t0 = times[0]!;
   const list = listPrepared && !('unavailable' in listPrepared) ? listPrepared : null;
-  const analyzed = list ? await ctx.list!.analyze(list, cast.jpegs) : null;
+  const drawnShares = async (page: PageDriver) => {
+    const analyzed = await ctx.list!.analyze(list!, cast.jpegs, page);
+    return 'unavailable' in analyzed ? [] : analyzed.drawn;
+  };
   return {
     jpegs: cast.jpegs,
     timesMs: times.map((t) => (t - t0) / 1000),
-    drawn: analyzed && !('unavailable' in analyzed) ? analyzed.drawn : [],
+    drawn: list ? drawnShares : null,
     blankShare: BLANK_FRAME_SHARE,
     rect: list ? list.geometry.rect : null,
     virtualized: list !== null, // scroll() corrects this once it knows

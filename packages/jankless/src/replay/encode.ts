@@ -1,6 +1,7 @@
 // Turns a measured run's trace screenshots into a WebM replay: each frame with the frame rate and
 // other stats, a chart of the whole run, and a marker on frames where a list's rows weren't drawn.
 import type { PageDriver, ScratchPage } from '../driver.js';
+import { batches } from '../batches.js';
 import { TOOL_NAME } from '../constants.js';
 import { muxWebM, type EncodedFrame } from './webm.js';
 import { ARCHIVO } from './font.js';
@@ -10,14 +11,23 @@ const REPLAY_SLOWDOWN = 4;
 /** A key frame this often, so the report's player can seek. */
 const KEY_FRAME_EVERY = 30;
 const REPLAY_BITRATE = 2_000_000;
+/** Frames waiting for the encoder. Each is an uncompressed picture of several MB. */
+const MAX_QUEUED_FRAMES = 4;
+/** Where the scratch page keeps its encoder between batches of frames. */
+const ENCODER_KEY = '__janklessReplayEncoder';
 
 export interface ReplayInput {
   /** Base64 JPEGs of the viewport, in order. */
   jpegs: string[];
   /** Each frame's time from the first, in real ms. */
   timesMs: number[];
-  /** scroll() only: each frame's drawn share relative to the list at rest, 0..1. Empty otherwise. */
-  drawn: number[];
+  /**
+   * scroll() only: works out each frame's drawn share relative to the list at rest, 0..1 (empty when
+   * it can't be judged). It decodes every frame, and most replays are never made, so it's called
+   * only when this one is. It uses the browser of the page it's given, because the measured page's
+   * can be closed by then. Null for measure().
+   */
+  drawn: ((page: PageDriver) => Promise<number[]>) | null;
   /** Below this share a frame is blank. */
   blankShare: number;
   /** The compositor's presented and dropped frames, in ms from the first screenshot. */
@@ -36,6 +46,19 @@ interface Chunk {
   timeMs: number;
   key: boolean;
   data: string;
+}
+
+/** The encoded frames finished since the last batch, and why encoding failed, if it did. */
+interface Encoded {
+  chunks: Chunk[];
+  failure: string;
+}
+
+/** What renderInPage() leaves in the scratch page. */
+interface InPageEncoder {
+  /** Renders and encodes the next frames. `from` is the index of the first. */
+  add(batch: { from: number; images: string[] }): Promise<Encoded>;
+  finish(): Promise<Encoded>;
 }
 
 const FRAME_MS = 1000 / 60;
@@ -74,25 +97,38 @@ function startOf(lastShown: number | null, firstDropped: number): number {
   return Math.max(lastShown ?? -Infinity, firstDropped - FRAME_MS);
 }
 
-/** Renders and encodes in the page. Self-contained: it's serialized into the browser. */
+/**
+ * Sets up the encoder in the page, for frames to be added in batches. Returns the video's size.
+ * Self-contained: it's serialized into the browser.
+ */
 async function renderInPage(
-  args: ReplayInput & {
+  args: Omit<ReplayInput, 'jpegs' | 'drawn'> & {
+    /** The first frame, for its size. */
+    first: string;
+    drawn: number[];
     hitches: Hitch[];
     labelHitchMs: number;
     slowdown: number;
     keyEvery: number;
     bitrate: number;
+    maxQueued: number;
+    encoderKey: string;
     fonts: { weight: number; woff2: string }[];
   },
 ) {
-  const bytes = (b64: string) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const bytes = (b64: string) => {
+    const s = atob(b64);
+    const out = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+    return out;
+  };
   // The panel's font, loaded from the package, so it looks the same on every machine.
   for (const f of args.fonts) {
     const face = new FontFace('Archivo', bytes(f.woff2), { weight: String(f.weight) });
     document.fonts.add(await face.load());
   }
   const decode = (b64: string) => createImageBitmap(new Blob([bytes(b64)], { type: 'image/jpeg' }));
-  const first = await decode(args.jpegs[0]!);
+  const first = await decode(args.first);
   // The panel is laid out for a recording this wide, and a wider recording scales it up with it,
   // so it keeps its proportions. Everything below is in these layout units.
   const PANEL_WIDTH = 500;
@@ -100,8 +136,7 @@ async function renderInPage(
   const imgW = first.width / scale;
   const imgH = first.height / scale;
   first.close();
-  const n = args.jpegs.length;
-  const total = args.timesMs[n - 1] ?? 0;
+  const total = args.timesMs[args.timesMs.length - 1] ?? 0;
   // Frames count as blank (rows not drawn) only on a virtualized list.
   const rowsMatter = args.rect !== null && args.virtualized;
 
@@ -250,8 +285,9 @@ async function renderInPage(
     };
   });
 
-  const chunks: Chunk[] = [];
+  let chunks: Chunk[] = [];
   let failure = '';
+  let wake = () => {};
   const encoder = new VideoEncoder({
     output: (chunk) => {
       const data = new Uint8Array(chunk.byteLength);
@@ -262,6 +298,7 @@ async function renderInPage(
     },
     error: (e) => {
       failure = String(e);
+      wake();
     },
   });
   encoder.configure({
@@ -272,8 +309,8 @@ async function renderInPage(
     framerate: 60 / args.slowdown,
   });
 
-  for (let i = 0; i < n; i++) {
-    const img = await decode(args.jpegs[i]!);
+  const addFrame = async (i: number, jpeg: string) => {
+    const img = await decode(jpeg);
     const now = args.timesMs[i]!;
     const next = args.timesMs[i + 1] ?? now + 1000 / 60;
     const drawn = args.drawn[i]!;
@@ -433,14 +470,38 @@ async function renderInPage(
     const frame = new VideoFrame(canvas, { timestamp: Math.round(args.timesMs[i]! * args.slowdown * 1000) });
     encoder.encode(frame, { keyFrame: i % args.keyEvery === 0 });
     frame.close();
-  }
-  // Hold the last frame briefly so the replay doesn't end abruptly.
-  const hold = new VideoFrame(canvas, { timestamp: Math.round((total * args.slowdown + 1000) * 1000) });
-  encoder.encode(hold, { keyFrame: false });
-  hold.close();
-  await encoder.flush();
-  encoder.close();
-  return { width: canvas.width, height: canvas.height, chunks, failure };
+  };
+  // Drawing is faster than encoding, so it waits for the encoder to catch up, or to fail.
+  encoder.ondequeue = () => wake();
+  const encoderCaughtUp = async () => {
+    while (encoder.encodeQueueSize > args.maxQueued && !failure)
+      await new Promise<void>((done) => (wake = done));
+  };
+  const takeEncoded = (): Encoded => {
+    const taken = chunks;
+    chunks = [];
+    return { chunks: taken, failure };
+  };
+  const inPage: InPageEncoder = {
+    async add({ from, images }) {
+      for (let k = 0; k < images.length && !failure; k++) {
+        await addFrame(from + k, images[k]!);
+        await encoderCaughtUp();
+      }
+      return takeEncoded();
+    },
+    async finish() {
+      // Hold the last frame briefly so the replay doesn't end abruptly.
+      const hold = new VideoFrame(canvas, { timestamp: Math.round((total * args.slowdown + 1000) * 1000) });
+      encoder.encode(hold, { keyFrame: false });
+      hold.close();
+      await encoder.flush();
+      encoder.close();
+      return takeEncoded();
+    },
+  };
+  Object.assign(window, { [args.encoderKey]: inPage });
+  return { width: canvas.width, height: canvas.height };
 }
 
 /**
@@ -461,21 +522,39 @@ export async function encodeReplay(
     if (!(await scratch.evaluate(() => typeof VideoEncoder !== 'undefined'))) {
       return { unavailable: "this browser has no WebCodecs VideoEncoder, so replays can't be encoded" };
     }
-    const out = await scratch.evaluate(renderInPage, {
-      ...input,
+    const { jpegs, drawn, ...rest } = input;
+    // Blank frames are marked only on a virtualized list.
+    const shares = drawn && input.virtualized ? await drawn(page) : [];
+    const { width, height } = await scratch.evaluate(renderInPage, {
+      ...rest,
+      first: jpegs[0]!,
+      drawn: shares,
       hitches: findHitches(input.frames),
       labelHitchMs: LABEL_HITCH_MS,
       slowdown: REPLAY_SLOWDOWN,
       keyEvery: KEY_FRAME_EVERY,
       bitrate: REPLAY_BITRATE,
+      maxQueued: MAX_QUEUED_FRAMES,
+      encoderKey: ENCODER_KEY,
       fonts: ARCHIVO,
     });
-    if (out.failure) return { unavailable: `the replay couldn't be encoded: ${out.failure}` };
-    const frames: EncodedFrame[] = out.chunks
-      .sort((a, b) => a.timeMs - b.timeMs)
-      .map((c) => ({ timeMs: c.timeMs, key: c.key, data: Uint8Array.from(Buffer.from(c.data, 'base64')) }));
+    const frames: EncodedFrame[] = [];
+    // The last step, with no batch, encodes the end of the video.
+    for (const batch of [...batches(jpegs), null]) {
+      const { chunks, failure } = await scratch.evaluate(
+        ({ key, batch }) => {
+          const encoder = (window as unknown as Record<string, InPageEncoder>)[key]!;
+          return batch ? encoder.add(batch) : encoder.finish();
+        },
+        { key: ENCODER_KEY, batch },
+      );
+      if (failure) return { unavailable: `the replay couldn't be encoded: ${failure}` };
+      for (const c of chunks)
+        frames.push({ timeMs: c.timeMs, key: c.key, data: Uint8Array.from(Buffer.from(c.data, 'base64')) });
+    }
+    frames.sort((a, b) => a.timeMs - b.timeMs);
     if (!frames[0]?.key) return { unavailable: "the replay's first frame wasn't a key frame" };
-    return muxWebM(frames, out.width, out.height, TOOL_NAME);
+    return muxWebM(frames, width, height, TOOL_NAME);
   } catch (err) {
     return { unavailable: `the replay couldn't be made: ${String(err).split('\n')[0]}` };
   } finally {

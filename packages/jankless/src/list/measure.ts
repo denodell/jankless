@@ -7,10 +7,14 @@ import { summarizeList } from './summarize.js';
 /** What the runner needs from a list: prepare each run, then analyse its screenshots. */
 export interface ListMeasurement {
   prepare(): Promise<ListPrepared | { unavailable: string }>;
-  /** The run's summary, plus each frame's drawn share relative to the list at rest (for replays). */
+  /**
+   * The run's summary, plus each frame's drawn share relative to the list at rest (for replays).
+   * The work happens in the browser of `browserPage`, or the measured page's when it's left out.
+   */
   analyze(
     prepared: ListPrepared,
     jpegs: string[],
+    browserPage?: PageDriver,
   ): Promise<{ result: ListResult; drawn: number[]; notes: string[] } | { unavailable: string }>;
 }
 
@@ -43,8 +47,8 @@ export function listMeasurement(
         return { unavailable: `the list couldn't be prepared: ${String(err).split('\n')[0]}` };
       }
     },
-    async analyze(prepared, jpegs) {
-      const a = await analyzeFrames(page, {
+    async analyze(prepared, jpegs, browserPage = page) {
+      const a = await analyzeFrames(browserPage, {
         jpegs,
         referencePng: prepared.referencePng,
         geometry: prepared.geometry,
