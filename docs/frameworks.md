@@ -85,6 +85,10 @@ To get the original names, Jankless takes the position that V8 gives for each fu
 
 Jankless fetches source maps with the page's cookies and HTTP credentials, so maps behind a sign-in work. It supports `//# sourceMappingURL` comments, `data:` URLs and the `SourceMap` header. If a page doesn't have source maps, the report uses the names in the bundle. If a script refers to a map that can't be loaded or parsed, the result includes a note about it.
 
+Scripts and maps are kept in memory while the test worker runs, so that the next test doesn't download and decode them again. Jankless still asks the server about each one every time, with the `ETag` it was given, and uses its copy only if the server answers that the file hasn't changed. Rebuilding your app during a run is safe, as long as the server changes the `ETag` when the file changes. A server that doesn't send one gets a full download every time. About 100MB of text is kept, and the files used longest ago go first.
+
+If a script or map takes more than 10 seconds, Jankless gives up on it, and doesn't try that URL again for a minute. Results in that time have the minified names, and the same note.
+
 Index maps, which are maps with `sections`, aren't supported, and the result includes a note about those too.
 
 ### Profile limits

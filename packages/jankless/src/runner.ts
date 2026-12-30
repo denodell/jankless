@@ -159,10 +159,16 @@ async function resolveNames(
   profiles: ProfileRun[],
 ): Promise<Map<string, ResolvedFrame>> {
   const resolved = new Map<string, ResolvedFrame>();
+  const lookups: Promise<void>[] = [];
   for (const frame of namedFrames(profiles)) {
-    const r = await resolver.resolve(frame).catch(() => null);
-    if (r) resolved.set(frameKey(frame), r);
+    const lookup = resolver
+      .resolve(frame)
+      .catch(() => null)
+      .then((r) => void (r && resolved.set(frameKey(frame), r)));
+    lookups.push(lookup);
+    await resolver.inTurn(lookup);
   }
+  await Promise.all(lookups);
   return resolved;
 }
 
@@ -617,8 +623,10 @@ async function combineRuns(
   };
   const { input, longFrames } = combineCollected(m, runs, supported, addSpread);
   // Scripts named through the page's source maps, in any mode: LoAF gives each one's position.
-  if (longFrames) longFrames.topScripts = await resolveScripts(longFrames.topScripts, m.resolver);
+  const topScripts = resolveScripts(longFrames?.topScripts ?? [], m.resolver);
+  await m.resolver.inTurn(topScripts);
   const traced: TraceResults = options.mode === 'full' ? await combineTraces(m, runs, addSpread) : {};
+  if (longFrames) longFrames.topScripts = await topScripts;
   await noteMapFailures(m.resolver, notes);
   const { frames, budget120, profile, list } = traced;
 

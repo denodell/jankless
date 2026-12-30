@@ -29,18 +29,53 @@ interface RawMap {
 }
 
 /**
- * A parsed source map v3 (not index maps with `sections`). Lines are decoded lazily: a large
- * bundle's map can be several MB, and only a handful of positions are ever looked up.
+ * A place in `mappings`, with the totals up to there. Every number in a segment is a change from
+ * the one before it, so decoding can only start where the totals are known.
+ */
+interface Cursor {
+  at: number;
+  /** The generated line and column. */
+  line: number;
+  column: number;
+  source: number;
+  originalLine: number;
+  originalColumn: number;
+  name: number;
+}
+
+/** How many segments apart the saved cursors are: a lookup decodes at most about two of these. */
+const MARK_EVERY = 1024;
+
+const COMMA = 44;
+const SEMICOLON = 59;
+
+/**
+ * A parsed source map v3 (not index maps with `sections`). A large bundle's map has millions of
+ * segments, and only a handful are ever looked up, so they're never all kept as objects. The
+ * mappings are read once, as far as a lookup needs, to save a cursor every so often, and a lookup
+ * decodes the few segments after the nearest one.
  */
 export class SourceMap {
   readonly sources: string[];
   readonly sourcesContent: (string | null)[];
   readonly names: string[];
-  private readonly lineStarts: number[] = [];
-  private readonly decoded = new Map<number, Segment[]>();
-  /** Running values carried across lines, decoded up to `decodedThrough`. */
-  private readonly state = { source: 0, line: 0, column: 0, name: 0 };
-  private decodedThrough = -1;
+  /** Saved cursors, in order. The first is the start of the mappings. */
+  private readonly marks: Cursor[] = [];
+  /** How far the mappings have been read. */
+  private readonly next: Cursor = {
+    at: 0,
+    line: 0,
+    column: 0,
+    source: 0,
+    originalLine: 0,
+    originalColumn: 0,
+    name: 0,
+  };
+  private reads = 0;
+  /** The last segment's numbers. */
+  private readonly fields: number[] = [];
+  /** Lines whose segments aren't in column order, which the format allows. */
+  private readonly unsorted = new Set<number>();
 
   private constructor(
     private readonly mappings: string,
@@ -51,13 +86,6 @@ export class SourceMap {
     this.sources = sources;
     this.sourcesContent = sourcesContent;
     this.names = names;
-    let start = 0;
-    for (;;) {
-      this.lineStarts.push(start);
-      const next = mappings.indexOf(';', start);
-      if (next < 0) break;
-      start = next + 1;
-    }
   }
 
   /** Parses map JSON, or returns a reason it can't be used. */
@@ -81,63 +109,89 @@ export class SourceMap {
     return new SourceMap(raw.mappings, sources, content, names);
   }
 
-  /** Segments on a generated line (0-based), in column order. */
-  segments(line: number): Segment[] {
-    if (line < 0 || line >= this.lineStarts.length) return [];
-    // Source, original line/column and name indices are deltas carried across lines, so every
-    // earlier line has to be decoded first (columns reset each line).
-    while (this.decodedThrough < line) this.decodeLine(this.decodedThrough + 1);
-    return this.decoded.get(line) ?? [];
+  /**
+   * Reads the segment at the cursor and moves the cursor to the separator after it. Returns how
+   * many numbers it had: 0 for an empty or malformed one, which changes nothing.
+   */
+  private read(c: Cursor): number {
+    let end = c.at;
+    for (; end < this.mappings.length; end++) {
+      const code = this.mappings.charCodeAt(end);
+      if (code === COMMA || code === SEMICOLON) break;
+    }
+    const v = decodeSegment(this.mappings, c.at, end, this.fields);
+    c.at = end;
+    if (!v || v.length === 0) return 0;
+    c.column += v[0]!;
+    if (v.length >= 4) {
+      c.source += v[1]!;
+      c.originalLine += v[2]!;
+      c.originalColumn += v[3]!;
+      if (v.length >= 5) c.name += v[4]!;
+    }
+    return v.length;
   }
 
-  private decodeLine(line: number): void {
-    const start = this.lineStarts[line]!;
-    const end = line + 1 < this.lineStarts.length ? this.lineStarts[line + 1]! - 1 : this.mappings.length;
-    const out: Segment[] = [];
-    let column = 0;
-    let s = start;
-    while (s < end) {
-      let e = this.mappings.indexOf(',', s);
-      if (e < 0 || e > end) e = end;
-      const v = decodeSegment(this.mappings, s, e);
-      if (v && v.length >= 1) {
-        column += v[0]!;
-        const seg: Segment = { column };
-        if (v.length >= 4) {
-          this.state.source += v[1]!;
-          this.state.line += v[2]!;
-          this.state.column += v[3]!;
-          seg.source = this.state.source;
-          seg.line = this.state.line;
-          seg.originalColumn = this.state.column;
-          if (v.length >= 5) {
-            this.state.name += v[4]!;
-            seg.name = this.state.name;
-          }
-        }
-        out.push(seg);
-      }
-      s = e + 1;
+  /** Moves the cursor past a separator. Columns start again on each generated line. */
+  private skipSeparator(c: Cursor): void {
+    if (this.mappings.charCodeAt(c.at) === SEMICOLON) {
+      c.line++;
+      c.column = 0;
     }
-    out.sort((a, b) => a.column - b.column);
-    this.decoded.set(line, out);
-    this.decodedThrough = line;
+    c.at++;
+  }
+
+  /** Reads to the end of a generated line, saving cursors on the way. */
+  private readThrough(line: number): void {
+    const c = this.next;
+    while (c.line <= line && c.at < this.mappings.length) {
+      if (this.reads++ % MARK_EVERY === 0) this.marks.push({ ...c });
+      const before = c.column;
+      if (this.read(c) && c.column < before) this.unsorted.add(c.line);
+      this.skipSeparator(c);
+    }
+  }
+
+  /**
+   * The segments on a generated line (0-based) that decide what's at `column`: every one at that
+   * column and the one before it, and usually some earlier ones. In column order.
+   */
+  segmentsNear(line: number, column: number): Segment[] {
+    this.readThrough(line);
+    const sorted = !this.unsorted.has(line);
+    // The last saved cursor before the column, or before the line when it's out of order.
+    let i = this.marks.length - 1;
+    for (; i > 0; i--) {
+      const m = this.marks[i]!;
+      if (m.line < line || (sorted && m.line === line && m.column < column)) break;
+    }
+    // The segment just before a cursor can be the one that covers the column, so start one earlier.
+    const from = this.marks[Math.max(0, i - 1)];
+    if (!from) return [];
+    const c = { ...from };
+    const out: Segment[] = [];
+    while (c.line <= line && c.at < this.mappings.length) {
+      const fields = this.read(c);
+      if (fields && c.line === line) {
+        if (sorted && c.column > column) break;
+        out.push({
+          column: c.column,
+          ...(fields >= 4
+            ? { source: c.source, line: c.originalLine, originalColumn: c.originalColumn }
+            : {}),
+          ...(fields >= 5 ? { name: c.name } : {}),
+        });
+      }
+      this.skipSeparator(c);
+    }
+    return sorted ? out : out.sort((a, b) => a.column - b.column);
   }
 
   /** The segment covering a generated position (the last one at or before the column). */
   private segmentAt(line: number, column: number): Segment | undefined {
-    const segs = this.segments(line);
-    let lo = 0;
-    let hi = segs.length - 1;
-    let found: Segment | undefined;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      if (segs[mid]!.column <= column) {
-        found = segs[mid];
-        lo = mid + 1;
-      } else hi = mid - 1;
-    }
-    return found;
+    return this.segmentsNear(line, column)
+      .filter((s) => s.column <= column)
+      .pop();
   }
 
   /** The original position of a generated one, or undefined when it isn't mapped. */
