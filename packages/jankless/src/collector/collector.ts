@@ -182,9 +182,13 @@ export function installCollector(config: CollectorConfig): void {
       if (cls.length) s += '.' + cls.slice(0, 2).join('.');
       const label = el.getAttribute && el.getAttribute('aria-label');
       if (label) return s + '[aria-label="' + label.slice(0, 40).replace(/"/g, "'") + '"]';
-      // A control without a stable id or a label is named by its text, as a person would.
-      const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
-      if (text && el.matches(TEXT_NAMED)) s += ':has-text("' + text.slice(0, 30).replace(/"/g, "'") + '")';
+      // A control without a stable id or a label is named by its text, as a person would. Only a
+      // control's text is read: this runs on every scroll event, and reading all the text in a long
+      // list each time makes the page drop frames. (A form field named "matches" hides the method.)
+      if (typeof el.matches === 'function' && el.matches(TEXT_NAMED)) {
+        const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (text) s += ':has-text("' + text.slice(0, 30).replace(/"/g, "'") + '")';
+      }
       return s;
     } catch (err) {
       fail('describe', err);
