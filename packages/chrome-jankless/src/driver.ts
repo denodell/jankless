@@ -65,7 +65,7 @@ const evaluateOn =
  * sign-in still gets its maps. `file:` URLs are read from disk.
  */
 export function pageFetcher(page: Page): FetchText {
-  return async (url) => {
+  return async (url, etag) => {
     if (url.startsWith('file:')) return { text: await readFile(fileURLToPath(url), 'utf8') };
     const cookies = await page
       .browserContext()
@@ -81,12 +81,19 @@ export function pageFetcher(page: Page): FetchText {
       .map((c) => `${c.name}=${c.value}`)
       .join('; ');
     const response = await fetch(url, {
-      headers: cookie ? { cookie } : {},
+      headers: { ...(cookie ? { cookie } : {}), ...(etag ? { 'if-none-match': etag } : {}) },
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
-    if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`);
+    const notModified = !!etag && response.status === 304;
+    if (!response.ok && !notModified) throw new Error(`HTTP ${response.status} for ${url}`);
     const header = response.headers.get('sourcemap') ?? response.headers.get('x-sourcemap');
-    return { text: await response.text(), ...(header ? { sourceMapHeader: header } : {}) };
+    const newEtag = response.headers.get('etag');
+    return {
+      text: await response.text(), // empty when it's not modified
+      notModified,
+      ...(newEtag ? { etag: newEtag } : {}),
+      ...(header ? { sourceMapHeader: header } : {}),
+    };
   };
 }
 

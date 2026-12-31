@@ -63,13 +63,22 @@ const evaluateOn =
  * API, so cookies and HTTP credentials apply. `file:` URLs are read from disk.
  */
 export function contextFetcher(context: BrowserContext): FetchText {
-  return async (url) => {
+  return async (url, etag) => {
     if (url.startsWith('file:')) return { text: await readFile(fileURLToPath(url), 'utf8') };
-    const response = await context.request.get(url, { timeout: FETCH_TIMEOUT_MS });
-    if (!response.ok()) throw new Error(`HTTP ${response.status()} for ${url}`);
+    const response = await context.request.get(url, {
+      timeout: FETCH_TIMEOUT_MS,
+      ...(etag ? { headers: { 'if-none-match': etag } } : {}),
+    });
+    const notModified = !!etag && response.status() === 304;
+    if (!response.ok() && !notModified) throw new Error(`HTTP ${response.status()} for ${url}`);
     const headers = response.headers();
     const header = headers['sourcemap'] ?? headers['x-sourcemap'];
-    return { text: await response.text(), ...(header ? { sourceMapHeader: header } : {}) };
+    return {
+      text: await response.text(), // empty when it's not modified
+      notModified,
+      ...(headers['etag'] ? { etag: headers['etag'] } : {}),
+      ...(header ? { sourceMapHeader: header } : {}),
+    };
   };
 }
 

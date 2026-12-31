@@ -9,26 +9,27 @@ const DIGIT_MASK = 31; // low 5 bits: value
 
 /**
  * Decodes one segment's VLQ numbers from `text[start..end)`. Returns null on a malformed
- * segment rather than throwing, so one bad segment can't sink a whole map.
+ * segment rather than throwing, so one bad segment can't sink a whole map. `out` is emptied and
+ * filled when given: a large map has millions of segments, too many for an array each.
  */
-export function decodeSegment(text: string, start: number, end: number): number[] | null {
-  const out: number[] = [];
+export function decodeSegment(text: string, start: number, end: number, out: number[] = []): number[] | null {
+  out.length = 0;
   let value = 0;
-  let shift = 0;
+  let scale = 1;
   for (let i = start; i < end; i++) {
     const code = text.charCodeAt(i);
     const digit = code < 128 ? VALUE[code]! : -1;
     if (digit < 0) return null;
-    value += (digit & DIGIT_MASK) * 2 ** shift;
+    value += (digit & DIGIT_MASK) * scale;
     if (digit & CONTINUATION) {
-      shift += 5;
-      if (shift > 50) return null; // beyond what a double holds exactly
+      scale *= 32;
+      if (scale > 2 ** 50) return null; // beyond what a double holds exactly
       continue;
     }
     // The lowest bit is the sign.
     out.push(value % 2 === 1 ? -Math.floor(value / 2) : Math.floor(value / 2));
     value = 0;
-    shift = 0;
+    scale = 1;
   }
-  return shift === 0 ? out : null;
+  return scale === 1 ? out : null;
 }
