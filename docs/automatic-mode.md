@@ -21,7 +21,7 @@ Each test that opens a page is measured once, for its whole run, with no warm-up
 - Long frames, which took more than 50ms, are listed with the scripts responsible, as in `measure()`. Only frames caused by an interaction are included, along with work that starts up to a second after it, in a timer or after a fetch. Frames from page loads and background timers are left out.
 - The result is written to `test-results/jankless/<test>/auto.json` and attached as `jankless: auto`, so the [reporter](../README.md#reporter) includes it.
 
-A test that doesn't open a page, such as an API test, has no result.
+A test that doesn't open a page, such as an API test, has no result. Automatic mode still starts the browser and creates a browser context for it, which took 10 to 40ms per test when we measured it. If a file only has tests like that, you can import `test` from `@playwright/test` in it instead, to avoid the extra time.
 
 CPU throttling is disabled by default in automatic mode, with `cpuThrottling: 1`, because slowing every test 4x would slow the whole suite and could break its timeouts. If the suite has time for it, `withJankless(base, { auto: true, cpuThrottling: 4 })` enables it.
 

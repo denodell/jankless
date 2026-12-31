@@ -175,12 +175,19 @@ async function drain(pages: Page[]): Promise<void> {
 }
 
 /**
+ * Contexts that have had a page. Records only ever come from a page, so a context that never had
+ * one has nothing on its way, and a test that only used contexts like that needn't wait for it.
+ */
+const hadPage = new WeakSet<BrowserContext>();
+
+/**
  * The browser reports an input once the next frame paints, so a test that closes a page right
  * after its last click (in afterEach, say) would lose that click. Closing a page, or a context
  * the test created, drains its collectors first.
  */
 function drainBeforeClose(context: BrowserContext, ownContext: boolean): void {
   const wrap = (p: Page) => {
+    hadPage.add(context);
     const close = p.close.bind(p);
     p.close = async (...args: Parameters<Page['close']>) => {
       await drain([p]);
@@ -192,7 +199,7 @@ function drainBeforeClose(context: BrowserContext, ownContext: boolean): void {
   if (ownContext) {
     const close = context.close.bind(context);
     context.close = async (...args: Parameters<BrowserContext['close']>) => {
-      await drain(context.pages());
+      if (hadPage.has(context)) await drain(context.pages());
       return close(...args);
     };
   }
@@ -556,6 +563,7 @@ export function withJankless<T extends object, W extends object>(
         }
 
         if (!docs) return;
+        if (!contexts.some((c) => hadPage.has(c))) return; // an API or logic test: nothing to wait for
         await drain(contexts.flatMap((c) => c.pages()));
         if (docs.size === 0) return; // the test never loaded a page: nothing to measure
 
